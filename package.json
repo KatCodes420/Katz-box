@@ -1,0 +1,20 @@
+{
+  "name": "katz-box",
+  "version": "1.0.0",
+  "description": "A local-first, modular social platform starter. The web client is an interactive mock-data prototype; the Rust API is a runnable foundation, not a production federation/RTC service.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "test:browser": "node tests/browser-test.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "playwright": "^1.66.1"
+  }
+}

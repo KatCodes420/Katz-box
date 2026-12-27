@@ -1,0 +1,12 @@
+# Example only. Adapt to your LiveKit version and infrastructure.
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: false
+# Deploy TURN/TLS behind a hardened relay endpoint. Do not expose host candidates
+# or enable direct peer fallback. Validate actual ICE candidate behavior.
+logging:
+  level: info
+  json: true
