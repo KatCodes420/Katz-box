@@ -37,3 +37,4 @@ Chronological by default. No engagement-ranked feed, paid reach, political trend
 The prototype's data and interactions are local demo state. DID authentication is a stub, presence is in-memory per process, payment URI validation is syntactic, and no real messages, payments, federation, E2EE, media uploads, or WebRTC calls are performed. Never describe these stubs as secure production features.
 
 For production, add migrations, authorization, rate limits, audit trails, abuse reporting, key management, federation conformance tests, encrypted media/message storage, backups, observability, and independent security review. Enforce WebRTC relay-only at both client and SFU/network layers; a UI toggle alone is not enforcement.
+Open source platform
