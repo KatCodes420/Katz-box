@@ -34,3 +34,8 @@ __pycache__/
 .notification-backup*/
 .notification-frontend-backup*/
 *.bak-*
+var/music-private/
+var/video-private/
+
+# Local media and generated runtime files
+/var/

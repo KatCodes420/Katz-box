@@ -21,49 +21,47 @@ async fn require_user(
         Ok(None) => Err(error(StatusCode::UNAUTHORIZED, "Please sign in first.")),
         Err(err) => {
             tracing::error!("Social interaction session lookup failed: {err}");
-            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify your session."))
+            Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify your session.",
+            ))
         }
     }
 }
 
-
-async fn social_state(
-    State(db): State<PgPool>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+async fn social_state(State(db): State<PgPool>, headers: HeaderMap) -> axum::response::Response {
     let (user_id, _) = match require_user(&db, &headers).await {
         Ok(user) => user,
         Err(response) => return response,
     };
 
-    let liked = sqlx::query_scalar::<_, i64>(
-        "SELECT post_id FROM post_likes WHERE user_id = $1"
-    )
-    .bind(user_id)
-    .fetch_all(&db)
-    .await;
+    let liked = sqlx::query_scalar::<_, i64>("SELECT post_id FROM post_likes WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(&db)
+        .await;
 
-    let saved = sqlx::query_scalar::<_, i64>(
-        "SELECT post_id FROM post_saves WHERE user_id = $1"
-    )
-    .bind(user_id)
-    .fetch_all(&db)
-    .await;
+    let saved = sqlx::query_scalar::<_, i64>("SELECT post_id FROM post_saves WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(&db)
+        .await;
 
-    let reposted = sqlx::query_scalar::<_, i64>(
-        "SELECT post_id FROM post_reposts WHERE user_id = $1"
-    )
-    .bind(user_id)
-    .fetch_all(&db)
-    .await;
+    let reposted =
+        sqlx::query_scalar::<_, i64>("SELECT post_id FROM post_reposts WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&db)
+            .await;
 
     match (liked, saved, reposted) {
         (Ok(liked), Ok(saved), Ok(reposted)) => {
-            Json(serde_json::json!({"liked": liked, "saved": saved, "reposted": reposted})).into_response()
+            Json(serde_json::json!({"liked": liked, "saved": saved, "reposted": reposted}))
+                .into_response()
         }
         (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
             tracing::error!("Social state lookup failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load your interaction state.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load your interaction state.",
+            )
         }
     }
 }
@@ -81,7 +79,7 @@ async fn repost_post(
     let result = sqlx::query(
         "INSERT INTO post_reposts (post_id, user_id)
          VALUES ($1, $2)
-         ON CONFLICT (post_id, user_id) DO NOTHING"
+         ON CONFLICT (post_id, user_id) DO NOTHING",
     )
     .bind(post_id)
     .bind(user_id)
@@ -92,7 +90,10 @@ async fn repost_post(
         Ok(done) => done.rows_affected() > 0,
         Err(err) => {
             tracing::error!("Repost creation failed: {err}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not repost this post.");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not repost this post.",
+            );
         }
     };
 
@@ -100,26 +101,31 @@ async fn repost_post(
         if let Err(err) = sqlx::query(
             "INSERT INTO notifications (recipient_id, actor_id, kind, post_id)
              SELECT author_id, $2, 'repost', id
-             FROM posts WHERE id = $1 AND author_id <> $2"
+             FROM posts WHERE id = $1 AND author_id <> $2",
         )
         .bind(post_id)
         .bind(user_id)
         .execute(&db)
-        .await {
+        .await
+        {
             tracing::error!("Repost notification insert failed: {err}");
         }
     }
 
-    match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM post_reposts WHERE post_id = $1"
-    )
-    .bind(post_id)
-    .fetch_one(&db)
-    .await {
-        Ok(reposts) => Json(serde_json::json!({"reposted": true, "reposts": reposts})).into_response(),
+    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM post_reposts WHERE post_id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+    {
+        Ok(reposts) => {
+            Json(serde_json::json!({"reposted": true, "reposts": reposts})).into_response()
+        }
         Err(err) => {
             tracing::error!("Repost count lookup failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load repost count.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load repost count.",
+            )
         }
     }
 }
@@ -134,27 +140,30 @@ async fn unrepost_post(
         Err(response) => return response,
     };
 
-    if let Err(err) = sqlx::query(
-        "DELETE FROM post_reposts WHERE post_id = $1 AND user_id = $2"
-    )
-    .bind(post_id)
-    .bind(user_id)
-    .execute(&db)
-    .await {
+    if let Err(err) = sqlx::query("DELETE FROM post_reposts WHERE post_id = $1 AND user_id = $2")
+        .bind(post_id)
+        .bind(user_id)
+        .execute(&db)
+        .await
+    {
         tracing::error!("Repost removal failed: {err}");
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not undo repost.");
     }
 
-    match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM post_reposts WHERE post_id = $1"
-    )
-    .bind(post_id)
-    .fetch_one(&db)
-    .await {
-        Ok(reposts) => Json(serde_json::json!({"reposted": false, "reposts": reposts})).into_response(),
+    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM post_reposts WHERE post_id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+    {
+        Ok(reposts) => {
+            Json(serde_json::json!({"reposted": false, "reposts": reposts})).into_response()
+        }
         Err(err) => {
             tracing::error!("Repost count lookup failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load repost count.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load repost count.",
+            )
         }
     }
 }
@@ -172,7 +181,7 @@ async fn like_post(
     let result = sqlx::query(
         "INSERT INTO post_likes (post_id, user_id)
          SELECT id, $2 FROM posts WHERE id = $1
-         ON CONFLICT (post_id, user_id) DO NOTHING"
+         ON CONFLICT (post_id, user_id) DO NOTHING",
     )
     .bind(post_id)
     .bind(user_id)
@@ -183,7 +192,10 @@ async fn like_post(
         Ok(done) => done.rows_affected() > 0,
         Err(err) => {
             tracing::error!("Like insert failed: {err}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not like this post.");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not like this post.",
+            );
         }
     };
 
@@ -191,28 +203,30 @@ async fn like_post(
         if let Err(err) = sqlx::query(
             "INSERT INTO notifications (recipient_id, actor_id, kind, post_id)
              SELECT author_id, $2, 'like', id
-             FROM posts WHERE id = $1 AND author_id <> $2"
+             FROM posts WHERE id = $1 AND author_id <> $2",
         )
         .bind(post_id)
         .bind(user_id)
         .execute(&db)
-        .await {
+        .await
+        {
             tracing::error!("Like notification insert failed: {err}");
         }
     }
 
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM post_likes WHERE post_id = $1"
-    )
-    .bind(post_id)
-    .fetch_one(&db)
-    .await;
+    let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM post_likes WHERE post_id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await;
 
     match count {
         Ok(count) => Json(serde_json::json!({"liked": true, "likes": count})).into_response(),
         Err(err) => {
             tracing::error!("Like count failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load like count.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load like count.",
+            )
         }
     }
 }
@@ -227,29 +241,31 @@ async fn unlike_post(
         Err(response) => return response,
     };
 
-    if let Err(err) = sqlx::query(
-        "DELETE FROM post_likes WHERE post_id = $1 AND user_id = $2"
-    )
-    .bind(post_id)
-    .bind(user_id)
-    .execute(&db)
-    .await
+    if let Err(err) = sqlx::query("DELETE FROM post_likes WHERE post_id = $1 AND user_id = $2")
+        .bind(post_id)
+        .bind(user_id)
+        .execute(&db)
+        .await
     {
         tracing::error!("Unlike failed: {err}");
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not remove your like.");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not remove your like.",
+        );
     }
 
-    match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM post_likes WHERE post_id = $1"
-    )
-    .bind(post_id)
-    .fetch_one(&db)
-    .await
+    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM post_likes WHERE post_id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
     {
         Ok(count) => Json(serde_json::json!({"liked": false, "likes": count})).into_response(),
         Err(err) => {
             tracing::error!("Like count failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load like count.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load like count.",
+            )
         }
     }
 }
@@ -267,7 +283,7 @@ async fn save_post(
     match sqlx::query(
         "INSERT INTO post_saves (post_id, user_id)
          SELECT id, $2 FROM posts WHERE id = $1
-         ON CONFLICT (post_id, user_id) DO NOTHING"
+         ON CONFLICT (post_id, user_id) DO NOTHING",
     )
     .bind(post_id)
     .bind(user_id)
@@ -275,13 +291,12 @@ async fn save_post(
     .await
     {
         Ok(result) if result.rows_affected() == 0 => {
-            let exists = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)"
-            )
-            .bind(post_id)
-            .fetch_one(&db)
-            .await
-            .unwrap_or(false);
+            let exists =
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)")
+                    .bind(post_id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap_or(false);
             if !exists {
                 return error(StatusCode::NOT_FOUND, "Post not found.");
             }
@@ -289,7 +304,10 @@ async fn save_post(
         Ok(_) => {}
         Err(err) => {
             tracing::error!("Save post failed: {err}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save this post.");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save this post.",
+            );
         }
     }
 
@@ -315,7 +333,10 @@ async fn unsave_post(
         Ok(_) => Json(serde_json::json!({"saved": false})).into_response(),
         Err(err) => {
             tracing::error!("Unsave post failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not remove this saved post.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not remove this saved post.",
+            )
         }
     }
 }
@@ -363,7 +384,10 @@ async fn list_comments(
         Ok(comments) => Json(comments).into_response(),
         Err(err) => {
             tracing::error!("Comment list failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load comments.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load comments.",
+            )
         }
     }
 }
@@ -381,28 +405,33 @@ async fn create_comment(
 
     let body = input.body.trim();
     if body.is_empty() || body.chars().count() > 5000 {
-        return error(StatusCode::BAD_REQUEST, "Comments must contain 1 to 5000 characters.");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Comments must contain 1 to 5000 characters.",
+        );
     }
 
-    let post_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)"
-    )
-    .bind(post_id)
-    .fetch_one(&db)
-    .await;
+    let post_exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)")
+            .bind(post_id)
+            .fetch_one(&db)
+            .await;
 
     match post_exists {
         Ok(true) => {}
         Ok(false) => return error(StatusCode::NOT_FOUND, "Post not found."),
         Err(err) => {
             tracing::error!("Post lookup for comment failed: {err}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify the post.");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify the post.",
+            );
         }
     }
 
     if let Some(parent_id) = input.parent_id {
         let parent_exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM post_comments WHERE id = $1 AND post_id = $2)"
+            "SELECT EXISTS(SELECT 1 FROM post_comments WHERE id = $1 AND post_id = $2)",
         )
         .bind(parent_id)
         .bind(post_id)
@@ -411,10 +440,18 @@ async fn create_comment(
 
         match parent_exists {
             Ok(true) => {}
-            Ok(false) => return error(StatusCode::BAD_REQUEST, "Reply target is not in this conversation."),
+            Ok(false) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Reply target is not in this conversation.",
+                )
+            }
             Err(err) => {
                 tracing::error!("Comment parent lookup failed: {err}");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify the reply target.");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not verify the reply target.",
+                );
             }
         }
     }
@@ -462,14 +499,15 @@ async fn create_comment(
                  FROM posts p
                  LEFT JOIN post_comments parent_comment ON parent_comment.id = $4
                  WHERE p.id = $1
-                   AND COALESCE(parent_comment.author_id, p.author_id) <> $2"
+                   AND COALESCE(parent_comment.author_id, p.author_id) <> $2",
             )
             .bind(post_id)
             .bind(user_id)
             .bind(comment.id)
             .bind(input.parent_id)
             .execute(&db)
-            .await {
+            .await
+            {
                 tracing::error!("Comment notification insert failed: {err}");
             }
 
@@ -477,7 +515,10 @@ async fn create_comment(
         }
         Err(err) => {
             tracing::error!("Comment creation failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not publish your comment.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not publish your comment.",
+            )
         }
     }
 }
@@ -492,10 +533,7 @@ struct SavedPost {
     created_at: String,
 }
 
-async fn list_saved(
-    State(db): State<PgPool>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+async fn list_saved(State(db): State<PgPool>, headers: HeaderMap) -> axum::response::Response {
     let (user_id, _) = match require_user(&db, &headers).await {
         Ok(user) => user,
         Err(response) => return response,
@@ -517,11 +555,13 @@ async fn list_saved(
         Ok(posts) => Json(posts).into_response(),
         Err(err) => {
             tracing::error!("Saved posts lookup failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load saved posts.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load saved posts.",
+            )
         }
     }
 }
-
 
 #[derive(Debug, Serialize, FromRow)]
 struct Notification {
@@ -560,29 +600,31 @@ async fn list_notifications(
            JOIN users u ON u.id = n.actor_id
            WHERE n.recipient_id = $1
            ORDER BY n.created_at DESC, n.id DESC
-           LIMIT 50"#
+           LIMIT 50"#,
     )
     .bind(user_id)
     .fetch_all(&db)
     .await;
 
     let unread = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM notifications WHERE recipient_id = $1 AND read_at IS NULL"
+        "SELECT COUNT(*) FROM notifications WHERE recipient_id = $1 AND read_at IS NULL",
     )
     .bind(user_id)
     .fetch_one(&db)
     .await;
 
     match (rows, unread) {
-        (Ok(notifications), Ok(unread_count)) => {
-            Json(serde_json::json!({
-                "notifications": notifications,
-                "unread_count": unread_count
-            })).into_response()
-        }
+        (Ok(notifications), Ok(unread_count)) => Json(serde_json::json!({
+            "notifications": notifications,
+            "unread_count": unread_count
+        }))
+        .into_response(),
         (Err(err), _) | (_, Err(err)) => {
             tracing::error!("Notification lookup failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load notifications.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load notifications.",
+            )
         }
     }
 }
@@ -598,25 +640,41 @@ async fn mark_notifications_read(
 
     match sqlx::query(
         "UPDATE notifications SET read_at = NOW()
-         WHERE recipient_id = $1 AND read_at IS NULL"
+         WHERE recipient_id = $1 AND read_at IS NULL",
     )
     .bind(user_id)
     .execute(&db)
-    .await {
+    .await
+    {
         Ok(_) => Json(serde_json::json!({"success": true})).into_response(),
         Err(err) => {
             tracing::error!("Mark notifications read failed: {err}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not update notifications.")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update notifications.",
+            )
         }
     }
 }
 
 pub fn router(db: PgPool) -> Router {
     Router::new()
-        .route("/v1/posts/:post_id/like", post(like_post).delete(unlike_post))
-        .route("/v1/posts/:post_id/repost", post(repost_post).delete(unrepost_post))
-        .route("/v1/posts/:post_id/save", post(save_post).delete(unsave_post))
-        .route("/v1/posts/:post_id/comments", get(list_comments).post(create_comment))
+        .route(
+            "/v1/posts/:post_id/like",
+            post(like_post).delete(unlike_post),
+        )
+        .route(
+            "/v1/posts/:post_id/repost",
+            post(repost_post).delete(unrepost_post),
+        )
+        .route(
+            "/v1/posts/:post_id/save",
+            post(save_post).delete(unsave_post),
+        )
+        .route(
+            "/v1/posts/:post_id/comments",
+            get(list_comments).post(create_comment),
+        )
         .route("/v1/saved", get(list_saved))
         .route("/v1/social/state", get(social_state))
         .route("/v1/notifications", get(list_notifications))

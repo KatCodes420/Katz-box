@@ -1,7 +1,13 @@
 use axum::http::Method;
 mod auth;
+mod creator;
+mod music;
+mod playlists;
 mod profiles;
 mod social;
+mod video_engagement;
+mod video_social;
+mod videos;
 
 use axum::{
     extract::{
@@ -210,8 +216,6 @@ async fn following_feed(
     Ok(Json(posts))
 }
 
-
-
 async fn get_post(
     State(state): State<AppState>,
     Path(post_id): Path<i64>,
@@ -228,7 +232,7 @@ async fn get_post(
                (SELECT q.text FROM posts q WHERE q.id = posts.quoted_post_id) AS quoted_text
         FROM posts
         WHERE id = $1
-        "#
+        "#,
     )
     .bind(post_id)
     .fetch_optional(&state.db)
@@ -269,7 +273,8 @@ async fn update_post(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "Could not verify login session."})),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -278,7 +283,8 @@ async fn update_post(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Post text must contain 1 to 10000 bytes."})),
-        ).into_response();
+        )
+            .into_response();
     }
 
     let result = sqlx::query_as::<_, Post>(
@@ -289,7 +295,7 @@ async fn update_post(
         RETURNING id, name, handle, time, avatar,
                   (SELECT u.avatar_url FROM users u WHERE u.id = posts.author_id) AS avatar_url,
                   text, tags, likes, replies, media, note, helpful, edited
-        "#
+        "#,
     )
     .bind(post_id)
     .bind(author_id)
@@ -302,13 +308,15 @@ async fn update_post(
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Post not found or you do not own it."})),
-        ).into_response(),
+        )
+            .into_response(),
         Err(error) => {
             tracing::error!("Post update failed: {error}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "Could not update post."})),
-            ).into_response()
+            )
+                .into_response()
         }
     }
 }
@@ -352,25 +360,28 @@ async fn create_post(
     }
 
     if let Some(quoted_id) = input.quoted_post_id {
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)"
-        )
-        .bind(quoted_id)
-        .fetch_one(&state.db)
-        .await;
+        let exists =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM posts WHERE id = $1)")
+                .bind(quoted_id)
+                .fetch_one(&state.db)
+                .await;
 
         match exists {
             Ok(true) => {}
-            Ok(false) => return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "The original post could not be found."})),
-            ).into_response(),
+            Ok(false) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "The original post could not be found."})),
+                )
+                    .into_response()
+            }
             Err(error) => {
                 tracing::error!("Quote target lookup failed: {error}");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": "Could not verify the quoted post."})),
-                ).into_response();
+                )
+                    .into_response();
             }
         }
     }
@@ -406,18 +417,19 @@ async fn create_post(
                     "INSERT INTO notifications (recipient_id, actor_id, kind, post_id)
                      SELECT author_id, $1, 'quote', $2
                      FROM posts
-                     WHERE id = $3 AND author_id <> $1"
+                     WHERE id = $3 AND author_id <> $1",
                 )
                 .bind(author_id)
                 .bind(post.id)
                 .bind(quoted_id)
                 .execute(&state.db)
-                .await {
+                .await
+                {
                     tracing::error!("Quote notification insert failed: {err}");
                 }
             }
             (StatusCode::CREATED, Json(post)).into_response()
-        },
+        }
         Err(error) => {
             tracing::error!("Database post insert failed: {error}");
             (
@@ -614,7 +626,13 @@ async fn main() {
             redis,
         }))
         .merge(profiles::router(state.db.clone()))
+        .merge(creator::router(state.db.clone()))
         .merge(social::router(state.db.clone()))
+        .merge(music::router(state.db.clone()))
+        .merge(playlists::router(state.db.clone()))
+        .merge(videos::router(state.db.clone()))
+        .merge(video_social::router(state.db.clone()))
+        .merge(video_engagement::router(state.db.clone()))
         .layer(axum::middleware::from_fn(csrf_guard))
         .layer(
             CorsLayer::new()
@@ -635,6 +653,7 @@ async fn main() {
                     axum::http::header::CONTENT_TYPE,
                     axum::http::header::AUTHORIZATION,
                     axum::http::HeaderName::from_static("x-katzbox-client"),
+                    axum::http::HeaderName::from_static("x-katzbox-viewer"),
                 ]),
         )
         .layer(TraceLayer::new_for_http());

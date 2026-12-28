@@ -202,17 +202,18 @@ async fn follow_profile(
             if done.rows_affected() > 0 {
                 if let Err(err) = sqlx::query(
                     "INSERT INTO notifications (recipient_id, actor_id, kind)
-                     VALUES ($1, $2, 'follow')"
+                     VALUES ($1, $2, 'follow')",
                 )
                 .bind(followed_id)
                 .bind(follower_id)
                 .execute(&db)
-                .await {
+                .await
+                {
                     tracing::error!("Follow notification insert failed: {err}");
                 }
             }
             Json(serde_json::json!({"following": true})).into_response()
-        },
+        }
         Err(err) => {
             tracing::error!("Follow insert failed: {err}");
             error(
