@@ -1,8 +1,13 @@
 use axum::http::Method;
 mod auth;
 mod creator;
+mod games;
+mod games_social;
+mod live;
+mod live_interactions;
 mod music;
 mod playlists;
+mod profile_cosmetics;
 mod profiles;
 mod social;
 mod video_engagement;
@@ -50,8 +55,46 @@ struct Post {
     name: String,
     handle: String,
     time: String,
+    #[sqlx(default)]
+    created_at: Option<String>,
     avatar: String,
     avatar_url: Option<String>,
+    #[sqlx(default)]
+    avatar_frame_style: Option<String>,
+    #[sqlx(default)]
+    profile_banner_style: Option<String>,
+    #[sqlx(default)]
+    nameplate_name: Option<String>,
+    #[sqlx(default)]
+    nameplate_style: Option<String>,
+    #[sqlx(default)]
+    profile_badge_icons: Option<String>,
+    #[sqlx(default)]
+    display_name_font: Option<String>,
+    #[sqlx(default)]
+    display_name_effect: Option<String>,
+    #[sqlx(default)]
+    name_color: Option<String>,
+    #[sqlx(default)]
+    gradient_start: Option<String>,
+    #[sqlx(default)]
+    gradient_end: Option<String>,
+    #[sqlx(default)]
+    prism_color_1: Option<String>,
+    #[sqlx(default)]
+    prism_color_2: Option<String>,
+    #[sqlx(default)]
+    prism_color_3: Option<String>,
+    #[sqlx(default)]
+    prism_color_4: Option<String>,
+    #[sqlx(default)]
+    prism_color_5: Option<String>,
+    #[sqlx(default)]
+    profile_theme: Option<String>,
+    #[sqlx(default)]
+    profile_effect: Option<String>,
+    #[sqlx(default)]
+    avatar_decoration_style: Option<String>,
     text: String,
     tags: String,
     likes: i64,
@@ -100,7 +143,26 @@ async fn list_posts(
         r#"
         SELECT id, name, handle, time, avatar,
                (SELECT u.avatar_url FROM users u WHERE u.id = posts.author_id) AS avatar_url,
-               text, tags, likes, replies, media, note, helpful, edited,
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_decoration_style,
+                              text, tags, likes, replies, media, note, helpful, edited,
+                              posts.created_at::TEXT AS created_at,
                (SELECT COUNT(*) FROM post_reposts r WHERE r.post_id = posts.id) AS reposts,
                quoted_post_id,
                (SELECT q.name FROM posts q WHERE q.id = posts.quoted_post_id) AS quoted_name,
@@ -153,7 +215,25 @@ async fn following_feed(
         WITH feed_items AS (
             SELECT p.id, p.name, p.handle, p.time, p.avatar,
                    (SELECT u.avatar_url FROM users u WHERE u.id = p.author_id) AS avatar_url,
-                   p.text, p.tags, p.likes, p.replies, p.media, p.note, p.helpful, p.edited,
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS avatar_decoration_style,
+                                  p.text, p.tags, p.likes, p.replies, p.media, p.note, p.helpful, p.edited,
                    (SELECT COUNT(*) FROM post_reposts r WHERE r.post_id = p.id) AS reposts,
                    NULL::TEXT AS reposted_by,
                    NULL::TEXT AS reposted_by_display_name,
@@ -173,7 +253,25 @@ async fn following_feed(
 
             SELECT p.id, p.name, p.handle, p.time, p.avatar,
                    (SELECT author.avatar_url FROM users author WHERE author.id = p.author_id) AS avatar_url,
-                   p.text, p.tags, p.likes, p.replies, p.media, p.note, p.helpful, p.edited,
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = p.author_id) AS avatar_decoration_style,
+                                  p.text, p.tags, p.likes, p.replies, p.media, p.note, p.helpful, p.edited,
                    (SELECT COUNT(*) FROM post_reposts count_row WHERE count_row.post_id = p.id) AS reposts,
                    u.username AS reposted_by,
                    COALESCE(NULLIF(u.display_name, ''), u.username) AS reposted_by_display_name,
@@ -192,9 +290,17 @@ async fn following_feed(
                )
         )
         SELECT id, name, handle, time, avatar, avatar_url,
+               avatar_frame_style, profile_banner_style, nameplate_name,
+               nameplate_style, profile_badge_icons,
+               display_name_font, display_name_effect, name_color,
+               gradient_start, gradient_end,
+               prism_color_1, prism_color_2, prism_color_3,
+               prism_color_4, prism_color_5, profile_theme, profile_effect,
+               avatar_decoration_style,
                text, tags, likes, replies, media, note, helpful, edited,
                reposts, reposted_by, reposted_by_display_name,
-               quoted_post_id, quoted_name, quoted_handle, quoted_text
+               quoted_post_id, quoted_name, quoted_handle, quoted_text,
+               feed_created_at::TEXT AS created_at
         FROM feed_items
         ORDER BY feed_created_at DESC, id DESC
         LIMIT 100
@@ -224,7 +330,26 @@ async fn get_post(
         r#"
         SELECT id, name, handle, time, avatar,
                (SELECT u.avatar_url FROM users u WHERE u.id = posts.author_id) AS avatar_url,
-               text, tags, likes, replies, media, note, helpful, edited,
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_decoration_style,
+                              text, tags, likes, replies, media, note, helpful, edited,
+                              posts.created_at::TEXT AS created_at,
                (SELECT COUNT(*) FROM post_reposts r WHERE r.post_id = posts.id) AS reposts,
                quoted_post_id,
                (SELECT q.name FROM posts q WHERE q.id = posts.quoted_post_id) AS quoted_name,
@@ -294,7 +419,26 @@ async fn update_post(
         WHERE id = $1 AND author_id = $2
         RETURNING id, name, handle, time, avatar,
                   (SELECT u.avatar_url FROM users u WHERE u.id = posts.author_id) AS avatar_url,
-                  text, tags, likes, replies, media, note, helpful, edited
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_decoration_style,
+                                 text, tags, likes, replies, media, note, helpful, edited,
+                                 posts.created_at::TEXT AS created_at
         "#,
     )
     .bind(post_id)
@@ -392,7 +536,26 @@ async fn create_post(
         VALUES ($1, $2, $3, $4, $5, $6, $7)
         RETURNING id, name, handle, time, avatar,
                   (SELECT u.avatar_url FROM users u WHERE u.id = posts.author_id) AS avatar_url,
-                  text, tags, likes, replies, media, note, helpful, edited,
+(SELECT ci.avatar_frame_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_frame_style,
+               (SELECT ci.profile_banner_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_banner_style,
+               (SELECT ci.nameplate_name FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_name,
+               (SELECT ci.nameplate_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS nameplate_style,
+               (SELECT ci.profile_badge_icons FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_badge_icons,
+               (SELECT ci.display_name_font FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_font,
+               (SELECT ci.display_name_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS display_name_effect,
+               (SELECT ci.name_color FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS name_color,
+               (SELECT ci.gradient_start FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_start,
+               (SELECT ci.gradient_end FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS gradient_end,
+               (SELECT ci.prism_color_1 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_1,
+               (SELECT ci.prism_color_2 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_2,
+               (SELECT ci.prism_color_3 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_3,
+               (SELECT ci.prism_color_4 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_4,
+               (SELECT ci.prism_color_5 FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS prism_color_5,
+               (SELECT ci.profile_theme FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_theme,
+               (SELECT ci.profile_effect FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS profile_effect,
+               (SELECT ci.avatar_decoration_style FROM profile_cosmetic_public_identity ci WHERE ci.user_id = posts.author_id) AS avatar_decoration_style,
+                                 text, tags, likes, replies, media, note, helpful, edited,
+                                 posts.created_at::TEXT AS created_at,
                   (SELECT COUNT(*) FROM post_reposts r WHERE r.post_id = posts.id) AS reposts,
                   quoted_post_id,
                   (SELECT q.name FROM posts q WHERE q.id = posts.quoted_post_id) AS quoted_name,
@@ -520,6 +683,25 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     state.connected.fetch_sub(1, Ordering::Relaxed);
 }
 
+fn allowed_web_origins() -> Vec<String> {
+    let configured = std::env::var("KATZBOX_WEB_ORIGINS")
+        .or_else(|_| std::env::var("KATZBOX_WEB_ORIGIN"))
+        .unwrap_or_else(|_| "http://127.0.0.1:5173".to_owned());
+
+    let origins: Vec<String> = configured
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    if origins.is_empty() {
+        vec!["http://127.0.0.1:5173".to_owned()]
+    } else {
+        origins
+    }
+}
+
 // Protect cookie-authenticated state-changing requests against cross-site requests.
 // Bearer-token clients are not affected by this cookie-specific check.
 async fn csrf_guard(
@@ -548,15 +730,16 @@ async fn csrf_guard(
             .unwrap_or(false);
 
         if has_session_cookie {
-            let expected_origin = std::env::var("KATZBOX_WEB_ORIGIN")
-                .unwrap_or_else(|_| "http://127.0.0.1:5173".to_owned());
-
             let supplied_origin = request
                 .headers()
                 .get(axum::http::header::ORIGIN)
                 .and_then(|value| value.to_str().ok());
 
-            if supplied_origin != Some(expected_origin.as_str()) {
+            let allowed_origins = allowed_web_origins();
+            if !allowed_origins
+                .iter()
+                .any(|origin| Some(origin.as_str()) == supplied_origin)
+            {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -569,6 +752,31 @@ async fn csrf_guard(
     }
 
     next.run(request).await
+}
+
+async fn security_headers(
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=()",
+        ),
+        ("x-permitted-cross-domain-policies", "none"),
+    ] {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(name),
+            axum::http::HeaderValue::from_static(value),
+        );
+    }
+
+    response
 }
 
 #[tokio::main]
@@ -626,20 +834,26 @@ async fn main() {
             redis,
         }))
         .merge(profiles::router(state.db.clone()))
+        .merge(profile_cosmetics::router(state.db.clone()))
         .merge(creator::router(state.db.clone()))
         .merge(social::router(state.db.clone()))
         .merge(music::router(state.db.clone()))
+        .merge(games::router(state.db.clone()))
+        .merge(games_social::router(state.db.clone()))
         .merge(playlists::router(state.db.clone()))
         .merge(videos::router(state.db.clone()))
+        .merge(live::router(state.db.clone()))
+        .merge(live_interactions::router(state.db.clone()))
         .merge(video_social::router(state.db.clone()))
         .merge(video_engagement::router(state.db.clone()))
         .layer(axum::middleware::from_fn(csrf_guard))
         .layer(
             CorsLayer::new()
                 .allow_origin(
-                    "http://127.0.0.1:5173"
-                        .parse::<axum::http::HeaderValue>()
-                        .unwrap(),
+                    allowed_web_origins()
+                        .into_iter()
+                        .filter_map(|origin| origin.parse::<axum::http::HeaderValue>().ok())
+                        .collect::<Vec<_>>(),
                 )
                 .allow_credentials(true)
                 .allow_methods([
@@ -656,9 +870,13 @@ async fn main() {
                     axum::http::HeaderName::from_static("x-katzbox-viewer"),
                 ]),
         )
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn(security_headers));
 
-    let addr: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+    let addr: SocketAddr = std::env::var("KATZBOX_API_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:3000".to_owned())
+        .parse()
+        .expect("KATZBOX_API_BIND must be a valid socket address");
 
     tracing::info!("Katz-box API listening on http://{addr}");
 

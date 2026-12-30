@@ -14,6 +14,7 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies"] }
 katzbox-core = { path = "../../crates/core" }
 argon2 = "0.5"
 rand = "0.8"
@@ -24,3 +25,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 dotenvy = "0.15"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+hmac = "0.12"
+sha1 = "0.10"
+ring = "0.17"
+subtle = "2.6"

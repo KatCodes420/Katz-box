@@ -6,6 +6,9 @@ import urllib.request
 import urllib.error
 from http.cookies import SimpleCookie
 from pathlib import Path
+from test_account_cleanup import TestAccountCleanup
+
+test_cleanup = TestAccountCleanup()
 
 API = "http://127.0.0.1:3000"
 MAILBOX = Path(".local-mail")
@@ -27,6 +30,7 @@ def request(path, method="GET", data=None, headers=None):
 print("\n1. Testing registration and verified browser session...")
 suffix = secrets.token_hex(6)
 username = "sec" + suffix
+test_cleanup.add(username)
 email = suffix + "@example.test"
 password = "KatzBoxSecurityTest!2026"
 

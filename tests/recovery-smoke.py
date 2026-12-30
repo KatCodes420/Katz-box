@@ -4,6 +4,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from pathlib import Path
+from test_account_cleanup import TestAccountCleanup
+
+test_cleanup = TestAccountCleanup()
 from urllib.error import HTTPError
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request, urlopen
@@ -46,6 +49,9 @@ def expect(status, expected, message):
 
 
 username = "recovery_" + secrets.token_hex(4)
+
+
+test_cleanup.add(username)
 email = username + "@example.org"
 
 print("1. Registering a temporary test account...")
@@ -129,6 +135,7 @@ print("PASS: Unknown email receives the same public response.")
 
 print("10. Testing simultaneous use of the same reset token...")
 race_username = "race_" + secrets.token_hex(4)
+test_cleanup.add(race_username)
 race_email = race_username + "@example.org"
 
 MAILBOX.unlink(missing_ok=True)

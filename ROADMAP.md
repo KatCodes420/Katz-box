@@ -1,6 +1,6 @@
 # Katz-box Product Roadmap
 
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 Status meanings:
 - [x] Implemented
@@ -19,8 +19,8 @@ Status meanings:
 - [x] Shorts
 - [x] Watch and Explore video feeds
 - [~] Full social-feed integration for videos and music
-- [ ] Creator analytics dashboard
-- [ ] Scheduled publishing
+- [x] Creator analytics dashboard
+- [x] Scheduled publishing
 - [ ] Creator notifications and publishing tools
 
 ## Phase 2 — Video Streaming and Player
@@ -41,30 +41,56 @@ Status meanings:
 - [x] View counting
 - [x] Comments and reactions
 - [x] Playlist playback queue
-- [ ] Generate HLS for existing videos that only have MP4
-- [ ] Subtitle upload and management
-- [ ] Subtitle selection and display
-- [ ] Multiple audio-track support
-- [ ] Audio-language selection
-- [ ] Balanced volume / loudness normalization
-- [ ] Voice boost
-- [ ] Improve streaming recovery and playback monitoring
+- [x] Generate HLS for existing videos that only have MP4
+- [x] Subtitle upload and management
+- [x] Subtitle selection and display
+- [x] Multiple audio-track support
+- [x] Audio-language selection
+- [x] Balanced volume / loudness normalization
+- [x] Voice boost
+- [x] Improve streaming recovery and playback monitoring
 
 ## Phase 3 — Livestreaming
 
-- [ ] Broadcast creation and scheduling
-- [ ] Secure stream keys
-- [ ] RTMP or equivalent stream ingest
-- [ ] Live transcoding and adaptive playback
-- [ ] Live chat
-- [ ] Chat moderation tools
-- [ ] Live viewer counts
-- [ ] Live channel status
-- [ ] Live discovery
-- [ ] Live notifications
-- [ ] Broadcast recording
-- [ ] Automatic replay publishing
-- [ ] Archived broadcasts in creator channels
+- [x] Broadcast creation and management
+- [x] Secure stream-key generation and hashing
+- [x] Stream-key rotation
+- [~] RTMP ingest and MediaMTX integration
+- [~] Live transcoding and adaptive playback
+- [x] API-proxied HLS playback
+- [x] Persistent live chat and WebSocket messaging
+- [x] Chat moderation tools
+- [x] Live viewer sessions and viewer counts
+- [x] Live channel status and lifecycle handling
+- [x] Live discovery and browsing (search, categories, sorting, pagination)
+- [~] Live notifications (reminders, live-start, reschedule/cancellation alerts and preferences)
+- [~] Broadcast recording and segment registration (validated callbacks, retries, disk reconciliation)
+- [~] Automatic replay processing (worker heartbeat, bounded retries, creator retry control)
+- [~] Archived broadcasts in creator channels
+- [x] Live reactions
+- [x] Watch-time activity points
+- [x] Creator watching streaks
+- [x] Live creator rewards and redemptions
+- [~] End-to-end livestream reliability testing
+- [x] Broadcast scheduling, rescheduling, and cancellation
+
+### Livestream testing and acceptance
+
+- [ ] OBS connection using valid stream credentials
+- [ ] Invalid, rotated and revoked stream-key authentication
+- [ ] End-to-end RTMP ingest to API-proxied HLS playback
+- [ ] Multiple concurrent viewers and accurate viewer counts
+- [ ] HLS quality switching during live playback
+- [ ] Playback recovery after network interruptions
+- [ ] Encoder disconnect and automatic reconnect
+- [ ] Chat and reactions with multiple simultaneous viewers
+- [ ] Rewards, points and creator streaks under concurrent activity
+- [ ] Recording segment completion and duplicate callback handling
+- [ ] Recovery from incomplete or failed recording segments
+- [ ] Replay processing and publication
+- [ ] Replay visibility and creator-channel archive playback
+- [ ] API and MediaMTX restart recovery during broadcasts
+- [ ] Authorization checks for private broadcasts and replay assets
 
 ## Phase 4 — Music Platform
 
@@ -78,7 +104,7 @@ Status meanings:
 - [x] Creator-channel Music section
 - [ ] Lyrics and timed lyrics
 - [ ] Additional release metadata and credits
-- [ ] Release scheduling
+- [x] Release scheduling
 - [ ] Artist analytics
 - [ ] Music discovery charts
 - [ ] Artist and track discovery improvements
@@ -109,7 +135,7 @@ Status meanings:
 
 - [~] Persistent social posts and feed
 - [x] Follow relationships
-- [~] Notifications
+- [~] Social notifications (inbox, per-user preferences, unread counts and explicit read controls)
 - [~] Direct messages
 - [~] Communities
 - [~] Boards and saved content
@@ -124,9 +150,9 @@ Status meanings:
 
 - [ ] Security review of authentication and permissions
 - [ ] Rate limits and abuse protection review
-- [ ] Automated API and integration tests
-- [ ] Automated video-processing tests
-- [ ] HLS playback and quality-switching tests
+- [~] Automated API and integration tests
+- [x] Automated video-processing tests
+- [x] HLS playback and quality-switching tests
 - [ ] Database backup and restore procedures
 - [ ] Storage quotas and cleanup policies
 - [ ] Background job monitoring and retry handling
@@ -139,12 +165,9 @@ Status meanings:
 
 ## Current Development Priority
 
-1. Subtitle upload, storage and playback.
-2. Multiple audio tracks and language selection.
-3. Balanced volume and voice boost.
-4. HLS backfill for existing processed videos.
-5. Automated streaming regression tests.
-6. Livestreaming foundation.
+1. Automated API/integration tests and browser HLS playback/quality-switching regression tests.
+2. Livestream recording, replay publishing and reliability.
+3. Production deployment and operational hardening.
 
 ## Implementation Notes
 
@@ -153,5 +176,10 @@ Status meanings:
 - Audio releases, regular videos and music videos are separate content types.
 - Playlists can contain music, videos, music videos or a mixture.
 - New video processing should preserve MP4 playback as a fallback.
+- The video player offers optional client-side balanced-volume compression and speech-focused voice boost; the native player volume remains the master control.
+- New video processing applies FFmpeg loudnorm to generated MP4 audio and each HLS audio track; original source uploads remain unchanged.
+- Adaptive HLS supports up to eight embedded audio tracks with language and title metadata. HLS.js allows manual selection; native HLS is browser-managed and MP4 fallback uses the default audio track.
+- Subtitle uploads accept WebVTT and SubRip; SRT files are validated and converted to WebVTT for browser playback.
 - Private content must remain protected across every streaming endpoint.
 - Features marked implemented should still receive regression tests before production.
+- Uploaded-video and livestream HLS players use bounded network/media recovery and prolonged-buffering watchdogs; browser fault-injection verification remains outstanding.

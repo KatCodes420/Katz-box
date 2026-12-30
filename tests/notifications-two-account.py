@@ -14,7 +14,7 @@ import http.cookiejar
 from pathlib import Path
 
 API = "http://127.0.0.1:3000"
-MAILPIT = "http://127.0.0.1:8025"
+MAILBOX = Path(".local-mail")
 ORIGIN = "http://127.0.0.1:5173"
 
 def check(condition, message):
@@ -69,58 +69,37 @@ def db(sql):
         raise RuntimeError("Database cleanup/query failed: " + result.stderr.strip())
     return result.stdout.strip()
 
-def mailpit_messages():
-    req = urllib.request.Request(
-        MAILPIT + "/api/v1/messages?start=0&limit=100",
-        headers={"Accept": "application/json"}
-    )
-    with urllib.request.urlopen(req, timeout=10) as response:
-        return json.load(response).get("messages", [])
-
-def verification_token(email, seen_ids):
+def verification_token(email):
     deadline = time.time() + 30
     while time.time() < deadline:
-        for msg in mailpit_messages():
-            msg_id = msg.get("ID") or msg.get("Id")
-            if not msg_id or msg_id in seen_ids:
-                continue
-            recipients = msg.get("To") or []
-            addresses = [
-                (x.get("Address") or x.get("address") or "").lower()
-                for x in recipients
-            ]
-            if email.lower() not in addresses:
-                continue
+        if MAILBOX.exists():
+            link = MAILBOX.read_text().strip()
+            token = urllib.parse.parse_qs(
+                urllib.parse.urlparse(link).query
+            ).get("verify", [None])[0]
+            if token:
+                return token
+        time.sleep(0.25)
+    raise RuntimeError(
+        f"Verification email for {email} did not appear in .local-mail."
+    )
 
-            req = urllib.request.Request(
-                MAILPIT + "/api/v1/message/" + urllib.parse.quote(msg_id),
-                headers={"Accept": "application/json"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as response:
-                detail = json.load(response)
-
-            text = " ".join(str(detail.get(k, "")) for k in ("Text", "HTML", "text", "html"))
-            match = re.search(r"[?&]verify=([A-Za-z0-9_-]+)", text)
-            if match:
-                return match.group(1)
-        time.sleep(0.5)
-    raise RuntimeError("Verification email did not arrive in Mailpit within 30 seconds.")
-
-def make_account(label, suffix, seen_ids):
+def make_account(label, suffix):
     username = f"notify_{label}_{suffix}"
     email = f"{username}@katzbox.test"
     password = "Kb-" + secrets.token_urlsafe(24) + "!"
     client = api_client()
 
     print(f"Registering temporary account {label}...")
+    MAILBOX.unlink(missing_ok=True)
     request(client, "/v1/auth/register", "POST", {
         "username": username,
         "email": email,
         "password": password
     })
 
-    print(f"Verifying temporary account {label} through Mailpit...")
-    token = verification_token(email, seen_ids)
+    print(f"Verifying temporary account {label} using the local development mailbox...")
+    token = verification_token(email)
     request(client, "/v1/auth/verify-email", "POST", {"token": token})
 
     print(f"Signing in temporary account {label}...")
@@ -133,17 +112,12 @@ def make_account(label, suffix, seen_ids):
 
 def main():
     suffix = secrets.token_hex(4)
-    seen_ids = {
-        m.get("ID") or m.get("Id")
-        for m in mailpit_messages()
-    }
-
     accounts = []
     print("Katz-box two-account notification integration test")
     try:
-        a = make_account("a", suffix, seen_ids)
+        a = make_account("a", suffix)
         accounts.append(a)
-        b = make_account("b", suffix, seen_ids)
+        b = make_account("b", suffix)
         accounts.append(b)
 
         print("\n[1/5] Account B follows account A...")

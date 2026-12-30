@@ -572,6 +572,13 @@ struct Notification {
     actor_display_name: String,
     post_id: Option<i64>,
     comment_id: Option<i64>,
+    live_broadcast_id: Option<i64>,
+    live_title: Option<String>,
+    live_scheduled_at: Option<String>,
+    game_invitation_id: Option<i64>,
+    game_id: Option<i64>,
+    game_title: Option<String>,
+    game_invitation_status: Option<String>,
     created_at: String,
     read_at: Option<String>,
 }
@@ -590,6 +597,16 @@ async fn list_notifications(
                   u.username AS actor_username,
                   COALESCE(NULLIF(u.display_name, ''), u.username) AS actor_display_name,
                   n.post_id, n.comment_id,
+                  n.live_broadcast_id,
+                  b.title AS live_title,
+                  n.game_invitation_id,
+                  gi.game_id,
+                  g.title AS game_title,
+                  gi.status AS game_invitation_status,
+                  CASE WHEN b.scheduled_at IS NULL THEN NULL
+                       ELSE to_char(b.scheduled_at AT TIME ZONE 'UTC',
+                                    'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                  END AS live_scheduled_at,
                   to_char(n.created_at AT TIME ZONE 'UTC',
                           'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                   CASE WHEN n.read_at IS NULL THEN NULL
@@ -598,6 +615,9 @@ async fn list_notifications(
                   END AS read_at
            FROM notifications n
            JOIN users u ON u.id = n.actor_id
+           LEFT JOIN live_broadcasts b ON b.id = n.live_broadcast_id
+           LEFT JOIN game_invitations gi ON gi.id = n.game_invitation_id
+           LEFT JOIN games g ON g.id = gi.game_id
            WHERE n.recipient_id = $1
            ORDER BY n.created_at DESC, n.id DESC
            LIMIT 50"#,
@@ -624,6 +644,127 @@ async fn list_notifications(
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not load notifications.",
+            )
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+struct NotificationPreferences {
+    social_follow: bool,
+    social_like: bool,
+    social_repost: bool,
+    social_comment: bool,
+    social_reply: bool,
+    social_quote: bool,
+    live_reminder: bool,
+    live_now: bool,
+    live_rescheduled: bool,
+    live_cancelled: bool,
+}
+
+async fn get_notification_preferences(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let (user_id, _) = match require_user(&db, &headers).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let result = sqlx::query(
+        "INSERT INTO notification_preferences (user_id)
+         VALUES ($1)
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(&db)
+    .await;
+
+    if let Err(err) = result {
+        tracing::error!("Creating notification preferences failed: {err}");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not load notification preferences.",
+        );
+    }
+
+    match sqlx::query_as::<_, NotificationPreferences>(
+        "SELECT social_follow, social_like, social_repost,
+                social_comment, social_reply, social_quote,
+                live_reminder, live_now, live_rescheduled, live_cancelled
+         FROM notification_preferences
+         WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&db)
+    .await
+    {
+        Ok(preferences) => Json(preferences).into_response(),
+        Err(err) => {
+            tracing::error!("Loading notification preferences failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load notification preferences.",
+            )
+        }
+    }
+}
+
+async fn update_notification_preferences(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+    Json(input): Json<NotificationPreferences>,
+) -> axum::response::Response {
+    let (user_id, _) = match require_user(&db, &headers).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+
+    let result = sqlx::query_as::<_, NotificationPreferences>(
+        "INSERT INTO notification_preferences (
+            user_id, social_follow, social_like, social_repost,
+            social_comment, social_reply, social_quote,
+            live_reminder, live_now, live_rescheduled, live_cancelled
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (user_id) DO UPDATE SET
+            social_follow = EXCLUDED.social_follow,
+            social_like = EXCLUDED.social_like,
+            social_repost = EXCLUDED.social_repost,
+            social_comment = EXCLUDED.social_comment,
+            social_reply = EXCLUDED.social_reply,
+            social_quote = EXCLUDED.social_quote,
+            live_reminder = EXCLUDED.live_reminder,
+            live_now = EXCLUDED.live_now,
+            live_rescheduled = EXCLUDED.live_rescheduled,
+            live_cancelled = EXCLUDED.live_cancelled,
+            updated_at = NOW()
+         RETURNING social_follow, social_like, social_repost,
+                   social_comment, social_reply, social_quote,
+                   live_reminder, live_now, live_rescheduled, live_cancelled",
+    )
+    .bind(user_id)
+    .bind(input.social_follow)
+    .bind(input.social_like)
+    .bind(input.social_repost)
+    .bind(input.social_comment)
+    .bind(input.social_reply)
+    .bind(input.social_quote)
+    .bind(input.live_reminder)
+    .bind(input.live_now)
+    .bind(input.live_rescheduled)
+    .bind(input.live_cancelled)
+    .fetch_one(&db)
+    .await;
+
+    match result {
+        Ok(preferences) => Json(preferences).into_response(),
+        Err(err) => {
+            tracing::error!("Saving notification preferences failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save notification preferences.",
             )
         }
     }
@@ -678,6 +819,10 @@ pub fn router(db: PgPool) -> Router {
         .route("/v1/saved", get(list_saved))
         .route("/v1/social/state", get(social_state))
         .route("/v1/notifications", get(list_notifications))
+        .route(
+            "/v1/notifications/preferences",
+            get(get_notification_preferences).put(update_notification_preferences),
+        )
         .route("/v1/notifications/read", post(mark_notifications_read))
         .with_state(db)
 }

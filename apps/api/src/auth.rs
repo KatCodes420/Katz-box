@@ -1,4 +1,5 @@
 mod recovery;
+mod totp;
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -319,6 +320,7 @@ pub fn router(state: AuthState) -> Router {
         .route("/v1/auth/logout", post(logout))
         .route("/v1/auth/me", axum::routing::get(me))
         .merge(recovery::router())
+        .merge(totp::router())
         .with_state(state)
 }
 
@@ -513,6 +515,64 @@ async fn login(
             "Please verify your email address before signing in.",
         )
         .into_response();
+    }
+
+    let totp_enabled = match sqlx::query_scalar::<_, bool>(
+        "SELECT totp_enabled_at IS NOT NULL FROM users WHERE id = $1",
+    )
+    .bind(user.id)
+    .fetch_one(&db)
+    .await
+    {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            tracing::error!("Authenticator login status lookup failed: {err}");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify account security settings.",
+            )
+            .into_response();
+        }
+    };
+
+    if totp_enabled {
+        let challenge = new_token();
+        let challenge_hash = hash_token(&challenge);
+
+        let _ = sqlx::query(
+            "DELETE FROM totp_login_challenges WHERE expires_at < NOW() OR consumed_at IS NOT NULL",
+        )
+        .execute(&db)
+        .await;
+
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT INTO totp_login_challenges (challenge_hash, user_id, expires_at)
+            VALUES ($1, $2, NOW() + INTERVAL '5 minutes')
+            "#,
+        )
+        .bind(&challenge_hash)
+        .bind(user.id)
+        .execute(&db)
+        .await
+        {
+            tracing::error!("Authenticator login challenge creation failed: {err}");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not start authenticator verification.",
+            )
+            .into_response();
+        }
+
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "requires_totp": true,
+                "challenge": challenge,
+                "expires_in_seconds": 300
+            })),
+        )
+            .into_response();
     }
 
     let token = new_token();

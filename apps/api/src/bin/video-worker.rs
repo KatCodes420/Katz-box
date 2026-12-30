@@ -8,6 +8,18 @@ use std::{
 };
 use tokio::process::Command;
 
+// EBU R128 loudness targets for generated web-video audio.
+const AUDIO_LOUDNESS_TARGET_I: i32 = -16;
+const AUDIO_TRUE_PEAK_TARGET_DB: f32 = -1.5;
+const AUDIO_LOUDNESS_RANGE_TARGET: i32 = 11;
+
+fn audio_loudnorm_filter() -> String {
+    format!(
+        "loudnorm=I={}:TP={}:LRA={}",
+        AUDIO_LOUDNESS_TARGET_I, AUDIO_TRUE_PEAK_TARGET_DB, AUDIO_LOUDNESS_RANGE_TARGET
+    )
+}
+
 #[derive(FromRow)]
 struct Job {
     id: i64,
@@ -35,6 +47,27 @@ fn safe_key(key: &str) -> bool {
 }
 
 async fn claim_job(db: &PgPool) -> Result<Option<(Job, String)>, sqlx::Error> {
+    sqlx::query(
+        "UPDATE videos
+         SET status = 'failed',
+             processing_error = COALESCE(
+                 processing_error,
+                 'Processing stopped after five attempts.'
+             ),
+             processing_claimed_at = NULL,
+             processing_claim_token = NULL,
+             updated_at = NOW()
+         WHERE status = 'processing'
+           AND live_broadcast_id IS NOT NULL
+           AND processing_attempts >= 5
+           AND (
+               processing_claimed_at IS NULL
+               OR processing_claimed_at < NOW() - INTERVAL '30 minutes'
+           )",
+    )
+    .execute(db)
+    .await?;
+
     let token = random_key("claim");
 
     let job = sqlx::query_as::<_, Job>(
@@ -47,6 +80,16 @@ async fn claim_job(db: &PgPool) -> Result<Option<(Job, String)>, sqlx::Error> {
                 processing_claimed_at IS NULL
                 OR processing_claimed_at < NOW() - INTERVAL '30 minutes'
               )
+              AND (
+                live_broadcast_id IS NULL
+                OR (
+                    processing_attempts < 5
+                    AND (
+                        processing_attempts = 0
+                        OR updated_at < NOW() - INTERVAL '1 minute'
+                    )
+                )
+              )
             ORDER BY created_at, id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
@@ -54,6 +97,15 @@ async fn claim_job(db: &PgPool) -> Result<Option<(Job, String)>, sqlx::Error> {
         UPDATE videos AS v
         SET processing_claimed_at = NOW(),
             processing_claim_token = $1,
+            processing_attempts = CASE
+                WHEN v.live_broadcast_id IS NOT NULL
+                THEN v.processing_attempts + 1
+                ELSE v.processing_attempts
+            END,
+            processing_error = CASE
+                WHEN v.live_broadcast_id IS NOT NULL THEN NULL
+                ELSE v.processing_error
+            END,
             updated_at = NOW()
         FROM candidate
         WHERE v.id = candidate.id
@@ -94,6 +146,8 @@ async fn probe_dimensions(path: &Path) -> Result<(i32, i32), String> {
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-select_streams",
                 "v:0",
                 "-show_entries",
@@ -251,6 +305,8 @@ async fn probe_source_audio_tracks(source: &Path) -> Result<Vec<SourceAudioTrack
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-select_streams",
                 "a",
                 "-show_entries",
@@ -373,6 +429,8 @@ async fn generate_hls_audio_tracks(
             "-map".to_owned(),
             format!("0:{}", source_track.source_stream_index),
             "-vn".to_owned(),
+            "-af".to_owned(),
+            audio_loudnorm_filter(),
             "-c:a".to_owned(),
             "aac".to_owned(),
             "-b:a".to_owned(),
@@ -815,6 +873,7 @@ async fn finalize_video(
                 hls_master_storage_key = $6,
                 processing_claimed_at = NULL,
                 processing_claim_token = NULL,
+                processing_error = NULL,
                 updated_at = NOW()
             WHERE id = $1
               AND status = 'processing'
@@ -874,7 +933,16 @@ async fn mark_failed(db: &PgPool, id: i64, token: &str, reason: &str) {
     if let Err(err) = sqlx::query(
         r#"
         UPDATE videos
-        SET status = 'failed',
+        SET status = CASE
+                WHEN live_broadcast_id IS NOT NULL
+                     AND processing_attempts < 5
+                THEN 'processing'
+                ELSE 'failed'
+            END,
+            processing_error = CASE
+                WHEN live_broadcast_id IS NOT NULL THEN $3
+                ELSE processing_error
+            END,
             processing_claimed_at = NULL,
             processing_claim_token = NULL,
             updated_at = NOW()
@@ -883,6 +951,7 @@ async fn mark_failed(db: &PgPool, id: i64, token: &str, reason: &str) {
     )
     .bind(id)
     .bind(token)
+    .bind(reason.chars().take(4000).collect::<String>())
     .execute(db)
     .await
     {
@@ -905,6 +974,36 @@ async fn process_job(db: &PgPool, dir: &Path, job: Job, token: &str) {
         mark_failed(db, job.id, token, "Invalid source storage key").await;
         return;
     }
+
+    let heartbeat_db = db.clone();
+    let heartbeat_id = job.id;
+    let heartbeat_token = token.to_owned();
+
+    let heartbeat = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+
+            match sqlx::query(
+                "UPDATE videos
+                 SET processing_claimed_at = NOW()
+                 WHERE id = $1
+                   AND status = 'processing'
+                   AND processing_claim_token = $2",
+            )
+            .bind(heartbeat_id)
+            .bind(&heartbeat_token)
+            .execute(&heartbeat_db)
+            .await
+            {
+                Ok(result) if result.rows_affected() == 1 => {}
+                Ok(_) => break,
+                Err(err) => {
+                    eprintln!("Could not renew processing claim for video {heartbeat_id}: {err}")
+                }
+            }
+        }
+    });
 
     let source = dir.join(&job.source_storage_key);
     let playback_key = random_key("mp4");
@@ -930,6 +1029,8 @@ async fn process_job(db: &PgPool, dir: &Path, job: Job, token: &str) {
         let source_arg = source.to_str().ok_or("Invalid source path")?;
         let output_arg = temp_playback.to_str().ok_or("Invalid output path")?;
 
+        let loudnorm_filter = audio_loudnorm_filter();
+
         run_command(
             "ffmpeg",
             &[
@@ -946,6 +1047,8 @@ async fn process_job(db: &PgPool, dir: &Path, job: Job, token: &str) {
                 "0:v:0",
                 "-map",
                 "0:a:0?",
+                "-af",
+                loudnorm_filter.as_str(),
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1096,6 +1199,8 @@ async fn process_job(db: &PgPool, dir: &Path, job: Job, token: &str) {
     } else {
         println!("Video {} processed successfully.", job.id);
     }
+
+    heartbeat.abort();
 }
 
 #[derive(Debug, FromRow)]
@@ -1731,6 +1836,11 @@ mod worker_audio_metadata_tests {
     use super::*;
 
     #[test]
+    fn uses_consistent_web_video_loudness_targets() {
+        assert_eq!(audio_loudnorm_filter(), "loudnorm=I=-16:TP=-1.5:LRA=11");
+    }
+
+    #[test]
     fn normalizes_common_iso_audio_languages() {
         for (input, expected) in [
             ("eng", "en"),
@@ -1837,5 +1947,186 @@ mod worker_audio_metadata_tests {
         assert_eq!(hls_quote("A\\B"), "A\\\\B");
         assert_eq!(hls_quote("A\nB"), "A B");
         assert_eq!(hls_quote("A\rB"), "A B");
+    }
+
+    struct HlsTestDirectory(PathBuf);
+
+    impl Drop for HlsTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn playlist_segments(dir: &Path, playlist_key: &str) -> Vec<PathBuf> {
+        let playlist = tokio::fs::read_to_string(dir.join(playlist_key))
+            .await
+            .expect("read generated HLS playlist");
+
+        assert!(playlist.lines().any(|line| line == "#EXTM3U"));
+
+        let segments = playlist
+            .lines()
+            .filter_map(|line| line.strip_prefix("segments/"))
+            .map(|name| dir.join(name))
+            .collect::<Vec<_>>();
+
+        assert!(!segments.is_empty(), "playlist must reference segments");
+
+        for segment in &segments {
+            assert!(
+                segment.is_file(),
+                "missing HLS segment: {}",
+                segment.display()
+            );
+        }
+
+        segments
+    }
+
+    async fn assert_ffmpeg_decodes(path: &Path) {
+        let args = vec![
+            "-nostdin".to_owned(),
+            "-hide_banner".to_owned(),
+            "-loglevel".to_owned(),
+            "error".to_owned(),
+            "-i".to_owned(),
+            path.to_string_lossy().into_owned(),
+            "-f".to_owned(),
+            "null".to_owned(),
+            "-".to_owned(),
+        ];
+
+        let args_ref = args.iter().map(String::as_str).collect::<Vec<_>>();
+
+        run_command("ffmpeg", &args_ref, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|err| panic!("FFmpeg could not decode generated segment: {err}"));
+    }
+
+    #[tokio::test]
+    async fn generates_multitrack_hls_with_playable_segments() {
+        let dir = std::env::temp_dir().join(random_key("hls-regression"));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("create isolated test directory");
+
+        let _cleanup = HlsTestDirectory(dir.clone());
+        let source = dir.join("fixture.mp4");
+
+        let mut fixture_args = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=4",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:0",
+            "title=English",
+            "-metadata:s:a:1",
+            "language=deu",
+            "-metadata:s:a:1",
+            "title=Deutsch",
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+        fixture_args.push(source.to_string_lossy().into_owned());
+
+        let fixture_args_ref = fixture_args.iter().map(String::as_str).collect::<Vec<_>>();
+
+        run_command("ffmpeg", &fixture_args_ref, Duration::from_secs(60))
+            .await
+            .expect("create synthetic multi-audio video");
+
+        let (width, height) = probe_dimensions(&source)
+            .await
+            .expect("probe synthetic video dimensions");
+
+        let (renditions, audio_tracks, generated_files) =
+            generate_hls_package(&source, &dir, width, height)
+                .await
+                .expect("generate HLS package");
+
+        assert_eq!(renditions.len(), 1);
+        assert_eq!(renditions[0].width, 320);
+        assert_eq!(renditions[0].height, 180);
+
+        assert_eq!(audio_tracks.len(), 2);
+        assert_eq!(
+            audio_tracks
+                .iter()
+                .map(|t| t.language_code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["en", "de"]
+        );
+        assert_eq!(
+            audio_tracks
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["English", "Deutsch"]
+        );
+        assert_eq!(
+            audio_tracks
+                .iter()
+                .map(|t| t.is_default)
+                .collect::<Vec<_>>(),
+            vec![true, false]
+        );
+
+        assert!(!generated_files.is_empty());
+
+        for file in &generated_files {
+            let metadata = tokio::fs::metadata(file)
+                .await
+                .unwrap_or_else(|err| panic!("missing generated file {}: {err}", file.display()));
+
+            assert!(metadata.len() > 0, "generated file is empty");
+        }
+
+        let video_segments = playlist_segments(&dir, &renditions[0].playlist_key).await;
+        assert_ffmpeg_decodes(&video_segments[0]).await;
+
+        for track in &audio_tracks {
+            let segments = playlist_segments(&dir, &track.playlist_key).await;
+            assert_ffmpeg_decodes(&segments[0]).await;
+        }
     }
 }

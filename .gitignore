@@ -39,3 +39,5 @@ var/video-private/
 
 # Local media and generated runtime files
 /var/
+/auto.key
+/auto.crt

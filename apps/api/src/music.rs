@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use std::{io::SeekFrom, path::PathBuf, time::Duration};
 use tokio::{
@@ -154,10 +155,78 @@ struct CreateRelease {
     release_type: String,
     #[serde(default = "private_visibility")]
     visibility: String,
+    #[serde(default = "standard_edition")]
+    edition: String,
+    #[serde(default)]
+    catalog_number: Option<String>,
+    #[serde(default)]
+    upc: Option<String>,
+    #[serde(default)]
+    language_code: Option<String>,
+    #[serde(default)]
+    is_explicit: bool,
 }
 
 fn private_visibility() -> String {
     "private".to_owned()
+}
+
+fn standard_edition() -> String {
+    "standard".to_owned()
+}
+
+fn normalize_release_metadata(
+    edition: String,
+    catalog_number: Option<String>,
+    upc: Option<String>,
+    language_code: Option<String>,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), ApiError> {
+    let edition = edition.trim();
+    if edition.is_empty() || edition.chars().count() > 80 || edition.chars().any(char::is_control) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Edition must contain 1–80 valid characters.",
+        ));
+    }
+
+    let catalog_number = catalog_number
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if catalog_number
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 80 || value.chars().any(char::is_control))
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Catalog number cannot exceed 80 valid characters.",
+        ));
+    }
+
+    let upc = upc
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if upc.as_ref().is_some_and(|value| {
+        !(12..=14).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "UPC/EAN must contain 12–14 digits.",
+        ));
+    }
+    let language_code = language_code
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if language_code
+        .as_ref()
+        .is_some_and(|value| !valid_language_code(value))
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Invalid release language code.",
+        ));
+    }
+
+    Ok((edition.to_owned(), catalog_number, upc, language_code))
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -166,8 +235,14 @@ struct Release {
     title: String,
     description: String,
     release_type: String,
+    edition: String,
+    catalog_number: Option<String>,
+    upc: Option<String>,
+    language_code: Option<String>,
+    is_explicit: bool,
     visibility: String,
     status: String,
+    scheduled_at: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -207,15 +282,25 @@ async fn create_release(
         ));
     }
 
+    let (edition, catalog_number, upc, language_code) = normalize_release_metadata(
+        input.edition,
+        input.catalog_number,
+        input.upc,
+        input.language_code,
+    )?;
+    let is_explicit = input.is_explicit;
+
     let release = sqlx::query_as::<_, Release>(
         r#"
         INSERT INTO music_releases (
-            artist_id, title, description, release_type, visibility
+            artist_id, title, description, release_type, visibility,
+            edition, catalog_number, upc, language_code, is_explicit
         )
-        SELECT user_id, $2, $3, $4, $5
+        SELECT user_id, $2, $3, $4, $5, $6, $7, $8, $9, $10
         FROM music_artists
         WHERE user_id = $1
-        RETURNING id, title, description, release_type, visibility, status,
+        RETURNING id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+                  scheduled_at::text AS scheduled_at,
                   created_at::text AS created_at,
                   updated_at::text AS updated_at
         "#,
@@ -225,6 +310,11 @@ async fn create_release(
     .bind(description)
     .bind(&input.release_type)
     .bind(&input.visibility)
+    .bind(&edition)
+    .bind(&catalog_number)
+    .bind(&upc)
+    .bind(&language_code)
+    .bind(is_explicit)
     .fetch_optional(&db)
     .await
     .map_err(|err| {
@@ -252,7 +342,8 @@ async fn list_releases(
 
     let releases = sqlx::query_as::<_, Release>(
         r#"
-        SELECT id, title, description, release_type, visibility, status,
+        SELECT id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+               scheduled_at::text AS scheduled_at,
                created_at::text AS created_at,
                updated_at::text AS updated_at
         FROM music_releases
@@ -274,6 +365,125 @@ async fn list_releases(
     Ok(Json(releases))
 }
 
+#[derive(Debug, Serialize, FromRow)]
+struct MusicLibraryTrack {
+    content_id: i64,
+    content_type: String,
+    title: String,
+    track_status: String,
+    duration_ms: i64,
+    track_release_title: String,
+    artist_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicMusicDiscoverQuery {
+    q: Option<String>,
+}
+
+async fn list_music_library(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<MusicLibraryTrack>>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    let tracks = sqlx::query_as::<_, MusicLibraryTrack>(
+        r#"
+        SELECT t.id AS content_id,
+               'track'::TEXT AS content_type,
+               t.title,
+               t.status AS track_status,
+               t.duration_ms,
+               r.title AS track_release_title,
+               a.artist_name
+        FROM music_tracks t
+        JOIN music_releases r ON r.id = t.release_id
+        JOIN music_artists a ON a.user_id = r.artist_id
+        WHERE t.status = 'ready'
+          AND t.playback_storage_key IS NOT NULL
+          AND (
+              r.artist_id = $1
+              OR (r.status = 'published' AND r.visibility = 'public')
+          )
+        ORDER BY r.created_at DESC, r.id DESC, t.track_number, t.id
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music library lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not load music library.",
+        )
+    })?;
+
+    Ok(Json(tracks))
+}
+
+async fn discover_public_music(
+    State(db): State<PgPool>,
+    axum::extract::Query(query): axum::extract::Query<PublicMusicDiscoverQuery>,
+) -> Result<Json<Vec<MusicLibraryTrack>>, ApiError> {
+    let term = query
+        .q
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    if term
+        .as_ref()
+        .map_or(false, |value| value.chars().count() > 120)
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Search query must be 120 characters or fewer.",
+        ));
+    }
+
+    let tracks = sqlx::query_as::<_, MusicLibraryTrack>(
+        r#"
+        SELECT t.id AS content_id,
+               'track'::TEXT AS content_type,
+               t.title,
+               t.status AS track_status,
+               t.duration_ms,
+               r.title AS track_release_title,
+               a.artist_name
+        FROM music_tracks t
+        JOIN music_releases r ON r.id = t.release_id
+        JOIN music_artists a ON a.user_id = r.artist_id
+        JOIN users u ON u.id = a.user_id
+        WHERE t.status = 'ready'
+          AND t.playback_storage_key IS NOT NULL
+          AND r.status = 'published'
+          AND r.visibility = 'public'
+          AND (
+              $1::text IS NULL
+              OR t.title ILIKE '%' || $1 || '%'
+              OR r.title ILIKE '%' || $1 || '%'
+              OR a.artist_name ILIKE '%' || $1 || '%'
+              OR u.username ILIKE '%' || $1 || '%'
+          )
+        ORDER BY COALESCE(r.release_date, r.created_at::date) DESC,
+                 r.id DESC, t.disc_number, t.track_number, t.id
+        LIMIT 100
+        "#,
+    )
+    .bind(term)
+    .fetch_all(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Public music discovery failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not discover music.",
+        )
+    })?;
+
+    Ok(Json(tracks))
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateRelease {
     title: String,
@@ -281,6 +491,16 @@ struct UpdateRelease {
     description: String,
     release_type: String,
     visibility: String,
+    #[serde(default = "standard_edition")]
+    edition: String,
+    #[serde(default)]
+    catalog_number: Option<String>,
+    #[serde(default)]
+    upc: Option<String>,
+    #[serde(default)]
+    language_code: Option<String>,
+    #[serde(default)]
+    is_explicit: bool,
 }
 
 // Only draft releases can be edited. This deliberately prevents an edit
@@ -325,6 +545,14 @@ async fn update_release(
         ));
     }
 
+    let (edition, catalog_number, upc, language_code) = normalize_release_metadata(
+        input.edition,
+        input.catalog_number,
+        input.upc,
+        input.language_code,
+    )?;
+    let is_explicit = input.is_explicit;
+
     let release = sqlx::query_as::<_, Release>(
         r#"
         UPDATE music_releases
@@ -332,11 +560,17 @@ async fn update_release(
             description = $4,
             release_type = $5,
             visibility = $6,
+            edition = $7,
+            catalog_number = $8,
+            upc = $9,
+            language_code = $10,
+            is_explicit = $11,
             updated_at = NOW()
         WHERE id = $1
           AND artist_id = $2
           AND status = 'draft'
-        RETURNING id, title, description, release_type, visibility, status,
+        RETURNING id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+                  scheduled_at::text AS scheduled_at,
                   created_at::text AS created_at,
                   updated_at::text AS updated_at
         "#,
@@ -347,6 +581,11 @@ async fn update_release(
     .bind(description)
     .bind(&input.release_type)
     .bind(&input.visibility)
+    .bind(&edition)
+    .bind(&catalog_number)
+    .bind(&upc)
+    .bind(&language_code)
+    .bind(is_explicit)
     .fetch_optional(&db)
     .await
     .map_err(|err| {
@@ -387,6 +626,341 @@ async fn update_release(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ScheduleReleaseInput {
+    scheduled_at: String,
+}
+
+async fn schedule_release(
+    State(db): State<PgPool>,
+    Path(release_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<ScheduleReleaseInput>,
+) -> Result<Json<Release>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if release_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid release ID."));
+    }
+
+    let requested_time = input.scheduled_at.trim();
+    if requested_time.is_empty() || requested_time.len() > 64 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Provide a valid scheduled date and time.",
+        ));
+    }
+
+    let schedule_timestamp = sqlx::query_scalar::<_, String>("SELECT $1::timestamptz::text")
+        .bind(requested_time)
+        .fetch_one(&db)
+        .await
+        .map_err(|err| {
+            let invalid_timestamp = matches!(
+                &err,
+                sqlx::Error::Database(database_error)
+                    if matches!(
+                        database_error.code().as_deref(),
+                        Some("22007" | "22008" | "22009" | "22P02")
+                    )
+            );
+
+            if invalid_timestamp {
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "Scheduled time must be a valid ISO date and time.",
+                )
+            } else {
+                tracing::error!("Music release schedule parsing failed: {err}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not validate scheduled time.",
+                )
+            }
+        })?;
+
+    let mut tx = db.begin().await.map_err(|err| {
+        tracing::error!("Music release scheduling transaction failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule release.",
+        )
+    })?;
+
+    let current = sqlx::query_as::<_, (String, Option<String>)>(
+        r#"
+        SELECT status, scheduled_at::text
+        FROM music_releases
+        WHERE id = $1 AND artist_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(release_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music release schedule lock failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule release.",
+        )
+    })?
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Release not found."))?;
+
+    if current.0 != "draft" || current.1.is_some() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Only an unscheduled draft release can be scheduled.",
+        ));
+    }
+
+    let time_is_valid = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT $1::timestamptz > NOW() + INTERVAL '1 minute'
+           AND $1::timestamptz <= NOW() + INTERVAL '365 days'
+        "#,
+    )
+    .bind(&schedule_timestamp)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music release schedule range check failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not validate scheduled time.",
+        )
+    })?;
+
+    if !time_is_valid {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Choose a time at least one minute in the future and within the next year.",
+        ));
+    }
+
+    let (track_count, unready_count) = sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT COUNT(*),
+               COUNT(*) FILTER (
+                   WHERE status <> 'ready'
+                      OR playback_storage_key IS NULL
+                      OR BTRIM(playback_storage_key) = ''
+                      OR playback_opus_storage_key IS NULL
+                      OR BTRIM(playback_opus_storage_key) = ''
+               )
+        FROM music_tracks
+        WHERE release_id = $1 AND artist_id = $2
+        "#,
+    )
+    .bind(release_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music release schedule readiness check failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not verify release tracks.",
+        )
+    })?;
+
+    if track_count == 0 || unready_count > 0 {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "The release needs at least one fully processed track before it can be scheduled.",
+        ));
+    }
+
+    let release = sqlx::query_as::<_, Release>(
+        r#"
+        UPDATE music_releases
+        SET status = 'processing',
+            scheduled_at = $3::timestamptz,
+            updated_at = NOW()
+        WHERE id = $1 AND artist_id = $2 AND status = 'draft'
+        RETURNING id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+                  scheduled_at::text AS scheduled_at,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+        "#,
+    )
+    .bind(release_id)
+    .bind(user_id)
+    .bind(&schedule_timestamp)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music release schedule update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule release.",
+        )
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!("Music release schedule commit failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule release.",
+        )
+    })?;
+
+    Ok(Json(release))
+}
+
+async fn cancel_release_schedule(
+    State(db): State<PgPool>,
+    Path(release_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Release>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if release_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid release ID."));
+    }
+
+    let release = sqlx::query_as::<_, Release>(
+        r#"
+        UPDATE music_releases
+        SET status = 'draft',
+            scheduled_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND artist_id = $2
+          AND status = 'processing'
+          AND scheduled_at IS NOT NULL
+        RETURNING id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+                  scheduled_at::text AS scheduled_at,
+                  created_at::text AS created_at,
+                  updated_at::text AS updated_at
+        "#,
+    )
+    .bind(release_id)
+    .bind(user_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music release schedule cancellation failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not cancel release schedule.",
+        )
+    })?;
+
+    match release {
+        Some(release) => Ok(Json(release)),
+        None => {
+            let owned = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM music_releases WHERE id = $1 AND artist_id = $2)",
+            )
+            .bind(release_id)
+            .bind(user_id)
+            .fetch_one(&db)
+            .await
+            .map_err(|err| {
+                tracing::error!("Music release ownership check failed: {err}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not verify release.",
+                )
+            })?;
+
+            if owned {
+                Err(error(
+                    StatusCode::CONFLICT,
+                    "This release does not have an active schedule.",
+                ))
+            } else {
+                Err(error(StatusCode::NOT_FOUND, "Release not found."))
+            }
+        }
+    }
+}
+
+async fn publish_due_releases_once(db: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+
+    let due_ids = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT id
+        FROM music_releases
+        WHERE status = 'processing'
+          AND scheduled_at IS NOT NULL
+          AND scheduled_at <= NOW()
+        ORDER BY scheduled_at, id
+        LIMIT 25
+        FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for release_id in due_ids {
+        let (track_count, unready_count) = sqlx::query_as::<_, (i64, i64)>(
+            r#"
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (
+                       WHERE status <> 'ready'
+                          OR playback_storage_key IS NULL
+                          OR BTRIM(playback_storage_key) = ''
+                          OR playback_opus_storage_key IS NULL
+                          OR BTRIM(playback_opus_storage_key) = ''
+                   )
+            FROM music_tracks
+            WHERE release_id = $1
+            "#,
+        )
+        .bind(release_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if track_count == 0 || unready_count > 0 {
+            tracing::warn!(
+                "Scheduled music release {release_id} is due but its tracks are not ready"
+            );
+            continue;
+        }
+
+        let result = sqlx::query(
+            r#"
+            UPDATE music_releases
+            SET status = 'published',
+                published_at = NOW(),
+                scheduled_at = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status = 'processing'
+              AND scheduled_at <= NOW()
+            "#,
+        )
+        .bind(release_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if result.rows_affected() == 1 {
+            tracing::info!("Published scheduled music release {release_id}");
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+fn start_scheduled_release_publisher(db: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+
+        loop {
+            interval.tick().await;
+
+            if let Err(err) = publish_due_releases_once(&db).await {
+                tracing::error!("Scheduled music publisher failed: {err}");
+            }
+        }
+    });
+}
+
 // Publishing is atomic: the release becomes public only if it has at least
 // one track and every track has completed processing and has a playback key.
 async fn publish_release(
@@ -409,12 +983,13 @@ async fn publish_release(
     })?;
 
     // This is the same lock acquired by the final track-upload insert.
-    let current_status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM music_releases WHERE id = $1 AND artist_id = $2 FOR UPDATE",
-    )
-    .bind(release_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
+    let (current_status, has_schedule) =
+        sqlx::query_as::<_, (String, bool)>(
+            "SELECT status, scheduled_at IS NOT NULL FROM music_releases WHERE id = $1 AND artist_id = $2 FOR UPDATE",
+        )
+        .bind(release_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
     .await
     .map_err(|err| {
         tracing::error!("Music release lock failed: {err}");
@@ -424,6 +999,13 @@ async fn publish_release(
         )
     })?
     .ok_or_else(|| error(StatusCode::NOT_FOUND, "Release not found."))?;
+
+    if has_schedule {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "This release is scheduled. Cancel its schedule before publishing immediately.",
+        ));
+    }
 
     if !["draft", "processing"].contains(&current_status.as_str()) {
         return Err(error(
@@ -475,7 +1057,8 @@ async fn publish_release(
             scheduled_at = NULL,
             updated_at = NOW()
         WHERE id = $1 AND artist_id = $2
-        RETURNING id, title, description, release_type, visibility, status,
+        RETURNING id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+                  scheduled_at::text AS scheduled_at,
                   created_at::text AS created_at,
                   updated_at::text AS updated_at
         "#,
@@ -1446,10 +2029,25 @@ async fn public_artist(
     })?
     .ok_or_else(|| error(StatusCode::NOT_FOUND, "Artist not found."))?;
 
-    let releases = sqlx::query_as::<_, (i64, String, String, String, String)>(
+    let releases = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ),
+    >(
         r#"
         SELECT id, title, description, release_type,
-               created_at::text AS created_at
+               created_at::text AS created_at, edition,
+               catalog_number, upc, language_code, is_explicit
         FROM music_releases
         WHERE artist_id = $1
           AND visibility = 'public'
@@ -1476,7 +2074,12 @@ async fn public_artist(
                 "title": release.1,
                 "description": release.2,
                 "release_type": release.3,
-                "created_at": release.4
+                "created_at": release.4,
+                "edition": release.5,
+                "catalog_number": release.6,
+                "upc": release.7,
+                "language_code": release.8,
+                "is_explicit": release.9
             })
         })
         .collect();
@@ -1499,10 +2102,26 @@ async fn public_release(
         return Err(error(StatusCode::BAD_REQUEST, "Invalid release ID."));
     }
 
-    let release = sqlx::query_as::<_, (i64, i64, String, String, String, String)>(
+    let release = sqlx::query_as::<
+        _,
+        (
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ),
+    >(
         r#"
         SELECT r.id, r.artist_id, a.artist_name, r.title,
-               r.description, r.release_type
+               r.description, r.release_type, r.edition,
+               r.catalog_number, r.upc, r.language_code, r.is_explicit
         FROM music_releases r
         JOIN music_artists a ON a.user_id = r.artist_id
         WHERE r.id = $1
@@ -1561,6 +2180,11 @@ async fn public_release(
         "title": release.3,
         "description": release.4,
         "release_type": release.5,
+        "edition": release.6,
+        "catalog_number": release.7,
+        "upc": release.8,
+        "language_code": release.9,
+        "is_explicit": release.10,
         "tracks": track_values
     })))
 }
@@ -1578,22 +2202,26 @@ async fn manage_release(
         return Err(error(StatusCode::BAD_REQUEST, "Invalid release ID."));
     }
 
-    let release = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
-        r#"
-        SELECT id, title, description, release_type, visibility, status
+    let release = sqlx::query_as::<_, (
+        i64, String, String, String, String, Option<String>, Option<String>,
+        Option<String>, bool, String, String, Option<String>
+    )>(
+            r#"
+        SELECT id, title, description, release_type, edition, catalog_number, upc, language_code, is_explicit, visibility, status,
+               scheduled_at::text AS scheduled_at
         FROM music_releases
         WHERE id = $1 AND artist_id = $2
         "#,
-    )
-    .bind(release_id)
-    .bind(user_id)
-    .fetch_optional(&db)
-    .await
-    .map_err(|err| {
-        tracing::error!("Music release management lookup failed: {err}");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load release.")
-    })?
-    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Release not found."))?;
+        )
+        .bind(release_id)
+        .bind(user_id)
+        .fetch_optional(&db)
+        .await
+        .map_err(|err| {
+            tracing::error!("Music release management lookup failed: {err}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load release.")
+        })?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Release not found."))?;
 
     let tracks = sqlx::query_as::<_, (i64, String, i32, i32, String, i64, String)>(
         r#"
@@ -1636,8 +2264,14 @@ async fn manage_release(
         "title": release.1,
         "description": release.2,
         "release_type": release.3,
-        "visibility": release.4,
-        "status": release.5,
+        "edition": release.4,
+        "catalog_number": release.5,
+        "upc": release.6,
+        "language_code": release.7,
+        "is_explicit": release.8,
+        "visibility": release.9,
+        "status": release.10,
+        "scheduled_at": release.11,
         "cover_url": sqlx::query_scalar::<_, Option<String>>("SELECT cover_storage_key FROM music_releases WHERE id = $1 AND artist_id = $2")
             .bind(release.0).bind(user_id).fetch_optional(&db).await.ok().flatten().flatten()
             .map(|_| format!("/v1/music/releases/{}/cover", release.0)),
@@ -1816,6 +2450,7 @@ async fn save_track_lyrics(
 async fn get_track_lyrics(
     State(db): State<PgPool>,
     Path((track_id, language_code)): Path<(i64, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     if track_id <= 0 || !valid_language_code(&language_code) {
         return Err(error(
@@ -1823,6 +2458,17 @@ async fn get_track_lyrics(
             "Invalid track or language code.",
         ));
     }
+
+    let viewer_id = match session_user(&db, &headers).await {
+        Ok(user) => user.map(|(id, _)| id),
+        Err(err) => {
+            tracing::error!("Lyrics viewer session lookup failed: {err}");
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify viewer session.",
+            ));
+        }
+    };
 
     let lyrics = sqlx::query_as::<_, (i64, String, String, String)>(
         r#"
@@ -1832,21 +2478,27 @@ async fn get_track_lyrics(
         JOIN music_releases r ON r.id = t.release_id
         WHERE l.track_id = $1
           AND l.language_code = $2
-          AND l.status = 'published'
-          AND t.status = 'ready'
-          AND r.status = 'published'
-          AND r.visibility IN ('public', 'unlisted')
+          AND (
+            t.artist_id = $3
+            OR (
+                l.status = 'published'
+                AND t.status = 'ready'
+                AND r.status = 'published'
+                AND r.visibility IN ('public', 'unlisted')
+            )
+          )
         "#,
     )
     .bind(track_id)
     .bind(&language_code)
+    .bind(viewer_id.unwrap_or(0))
     .fetch_optional(&db)
     .await
     .map_err(|err| {
-        tracing::error!("Public lyrics lookup failed: {err}");
+        tracing::error!("Music lyrics lookup failed: {err}");
         error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load lyrics.")
     })?
-    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Published lyrics not found."))?;
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Lyrics not found."))?;
 
     let lines = sqlx::query_as::<_, (i32, Option<i64>, Option<i64>, String)>(
         r#"
@@ -2244,7 +2896,19 @@ async fn add_track_credit(
 async fn list_release_credits(
     State(db): State<PgPool>,
     Path(release_id): Path<i64>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
+    let viewer_id = match session_user(&db, &headers).await {
+        Ok(user) => user.map(|(id, _)| id),
+        Err(err) => {
+            tracing::error!("Release credits viewer lookup failed: {err}");
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify viewer session.",
+            ));
+        }
+    };
+
     let credits = sqlx::query_as::<
         _,
         (
@@ -2262,12 +2926,18 @@ async fn list_release_credits(
         JOIN music_releases r ON r.id = c.release_id
         LEFT JOIN music_artists a ON a.user_id = c.artist_id
         WHERE c.release_id = $1
-          AND r.status = 'published'
-          AND r.visibility IN ('public', 'unlisted')
+          AND (
+            r.artist_id = $2
+            OR (
+                r.status = 'published'
+                AND r.visibility IN ('public', 'unlisted')
+            )
+          )
         ORDER BY c.display_order, c.id
         "#,
     )
     .bind(release_id)
+    .bind(viewer_id.unwrap_or(0))
     .fetch_all(&db)
     .await
     .map_err(|err| {
@@ -2291,7 +2961,19 @@ async fn list_release_credits(
 async fn list_track_credits(
     State(db): State<PgPool>,
     Path(track_id): Path<i64>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
+    let viewer_id = match session_user(&db, &headers).await {
+        Ok(user) => user.map(|(id, _)| id),
+        Err(err) => {
+            tracing::error!("Track credits viewer lookup failed: {err}");
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify viewer session.",
+            ));
+        }
+    };
+
     let credits = sqlx::query_as::<
         _,
         (
@@ -2310,13 +2992,19 @@ async fn list_track_credits(
         JOIN music_releases r ON r.id = t.release_id
         LEFT JOIN music_artists a ON a.user_id = c.artist_id
         WHERE c.track_id = $1
-          AND t.status = 'ready'
-          AND r.status = 'published'
-          AND r.visibility IN ('public', 'unlisted')
+          AND (
+            t.artist_id = $2
+            OR (
+                t.status = 'ready'
+                AND r.status = 'published'
+                AND r.visibility IN ('public', 'unlisted')
+            )
+          )
         ORDER BY c.display_order, c.id
         "#,
     )
     .bind(track_id)
+    .bind(viewer_id.unwrap_or(0))
     .fetch_all(&db)
     .await
     .map_err(|err| {
@@ -2528,11 +3216,379 @@ async fn stream_track(
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not stream audio."))
 }
 
+fn music_play_token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+fn qualified_music_listen_threshold(duration_ms: i64) -> i64 {
+    if duration_ms < 60_000 {
+        (duration_ms / 2).max(1)
+    } else {
+        30_000
+    }
+}
+
+fn music_listen_credit(
+    elapsed_ms: i64,
+    previous_position_ms: i64,
+    position_ms: i64,
+    playing: bool,
+) -> i64 {
+    if !playing || elapsed_ms <= 0 {
+        return 0;
+    }
+
+    let elapsed_ms = elapsed_ms.clamp(0, 15_000);
+    let advance_ms = position_ms.saturating_sub(previous_position_ms);
+
+    // Large jumps and backwards seeks do not count as listening.
+    if advance_ms <= 0 || advance_ms > elapsed_ms.saturating_mul(2).saturating_add(2_500) {
+        return 0;
+    }
+
+    elapsed_ms.min(advance_ms)
+}
+
+async fn start_music_play_session(
+    State(db): State<PgPool>,
+    Path(track_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if track_id <= 0 {
+        return Err(error(StatusCode::NOT_FOUND, "Track not found."));
+    }
+
+    let track = sqlx::query_as::<_, (i64, String, String, String, i64)>(
+        r#"
+        SELECT r.artist_id, t.status, r.status, r.visibility, t.duration_ms
+        FROM music_tracks t
+        JOIN music_releases r ON r.id = t.release_id
+        WHERE t.id = $1
+        "#,
+    )
+    .bind(track_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music play-session track lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not load this track.",
+        )
+    })?
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Track not found."))?;
+
+    let (artist_id, track_status, release_status, visibility, duration_ms) = track;
+    if track_status != "ready" {
+        return Err(error(StatusCode::NOT_FOUND, "Track is not ready."));
+    }
+
+    let viewer_id = session_user(&db, &headers)
+        .await
+        .map_err(|err| {
+            tracing::error!("Music play-session authentication failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify access.",
+            )
+        })?
+        .map(|user| user.0);
+
+    let is_public = release_status == "published" && visibility == "public";
+    if !is_public && viewer_id != Some(artist_id) {
+        return Err(error(StatusCode::NOT_FOUND, "Track not found."));
+    }
+
+    // Artist previews must not inflate their own audience analytics.
+    if viewer_id == Some(artist_id) {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"tracked": false, "reason": "artist_preview"})),
+        ));
+    }
+
+    let mut random = [0_u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let token = URL_SAFE_NO_PAD.encode(random);
+    let token_hash = music_play_token_hash(&token);
+
+    sqlx::query("DELETE FROM music_play_sessions WHERE expires_at < NOW()")
+        .execute(&db)
+        .await
+        .map_err(|err| {
+            tracing::error!("Expired music play-session cleanup failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not start playback tracking.",
+            )
+        })?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO music_play_sessions
+            (token_hash, track_id, artist_id, listener_id, expires_at)
+        VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 minutes')
+        "#,
+    )
+    .bind(token_hash)
+    .bind(track_id)
+    .bind(artist_id)
+    .bind(viewer_id)
+    .execute(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music play-session creation failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not start playback tracking.",
+        )
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "tracked": true,
+            "token": token,
+            "track_id": track_id,
+            "duration_ms": duration_ms,
+            "required_listen_ms": qualified_music_listen_threshold(duration_ms)
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct MusicPlayHeartbeatInput {
+    token: String,
+    position_ms: i64,
+    playing: bool,
+}
+
+async fn music_play_heartbeat(
+    State(db): State<PgPool>,
+    headers: HeaderMap,
+    Json(input): Json<MusicPlayHeartbeatInput>,
+) -> Result<Json<Value>, ApiError> {
+    if !(32..=128).contains(&input.token.len()) || input.position_ms < 0 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Invalid playback session update.",
+        ));
+    }
+
+    let viewer_id = session_user(&db, &headers)
+        .await
+        .map_err(|err| {
+            tracing::error!("Music heartbeat authentication failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify access.",
+            )
+        })?
+        .map(|user| user.0);
+
+    let token_hash = music_play_token_hash(&input.token);
+    let mut tx = db.begin().await.map_err(|err| {
+        tracing::error!("Music heartbeat transaction failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update playback session.",
+        )
+    })?;
+
+    let session = sqlx::query_as::<_, (i64, i64, Option<i64>, i64, i64, bool, i64, i64)>(
+        r#"
+        SELECT
+            s.track_id,
+            s.artist_id,
+            s.listener_id,
+            s.last_position_ms,
+            s.listened_ms,
+            s.qualified_at IS NOT NULL,
+            GREATEST(
+                0::BIGINT,
+                LEAST(
+                    15000::BIGINT,
+                    (EXTRACT(EPOCH FROM (NOW() - s.last_heartbeat_at)) * 1000)::BIGINT
+                )
+            ),
+            t.duration_ms
+        FROM music_play_sessions s
+        JOIN music_tracks t ON t.id = s.track_id
+        WHERE s.token_hash = $1
+          AND s.expires_at > NOW()
+        FOR UPDATE OF s
+        "#,
+    )
+    .bind(&token_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music heartbeat session lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update playback session.",
+        )
+    })?
+    .ok_or_else(|| {
+        error(
+            StatusCode::NOT_FOUND,
+            "Playback session expired or not found.",
+        )
+    })?;
+
+    let (
+        track_id,
+        artist_id,
+        listener_id,
+        previous_position,
+        previous_listened,
+        already_qualified,
+        elapsed_ms,
+        duration_ms,
+    ) = session;
+
+    if listener_id != viewer_id {
+        return Err(error(
+            StatusCode::UNAUTHORIZED,
+            "Playback session does not match this viewer.",
+        ));
+    }
+    if input.position_ms > duration_ms.saturating_add(1_500) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Playback position exceeds track duration.",
+        ));
+    }
+
+    let credited_ms = if already_qualified {
+        0
+    } else {
+        music_listen_credit(
+            elapsed_ms,
+            previous_position,
+            input.position_ms,
+            input.playing,
+        )
+    };
+    let listened_ms = previous_listened
+        .saturating_add(credited_ms)
+        .min(duration_ms);
+    let required_ms = qualified_music_listen_threshold(duration_ms);
+    let newly_qualified = !already_qualified && listened_ms >= required_ms;
+
+    sqlx::query(
+        r#"
+        UPDATE music_play_sessions
+        SET last_position_ms = $2,
+            listened_ms = $3,
+            last_heartbeat_at = NOW(),
+            expires_at = NOW() + INTERVAL '30 minutes',
+            qualified_at = CASE
+                WHEN $4 THEN COALESCE(qualified_at, NOW())
+                ELSE qualified_at
+            END
+        WHERE token_hash = $1
+        "#,
+    )
+    .bind(&token_hash)
+    .bind(input.position_ms)
+    .bind(listened_ms)
+    .bind(newly_qualified)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Music heartbeat update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update playback session.",
+        )
+    })?;
+
+    let play_recorded =
+        if newly_qualified {
+            if let Some(listener_id) = listener_id {
+                sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2::text, 0))"
+            )
+            .bind(track_id)
+            .bind(listener_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::error!("Music play deduplication lock failed: {err}");
+                error(StatusCode::INTERNAL_SERVER_ERROR, "Could not record this play.")
+            })?;
+            }
+
+            let inserted = sqlx::query(
+                r#"
+            INSERT INTO music_track_play_events
+                (session_hash, track_id, artist_id, listener_id, listened_ms)
+            SELECT $1, $2, $3, $4, $5
+            WHERE $4::BIGINT IS NULL
+               OR NOT EXISTS (
+                    SELECT 1
+                    FROM music_track_play_events
+                    WHERE track_id = $2
+                      AND listener_id = $4
+                      AND qualified_at > NOW() - INTERVAL '30 minutes'
+               )
+            ON CONFLICT (session_hash) DO NOTHING
+            "#,
+            )
+            .bind(&token_hash)
+            .bind(track_id)
+            .bind(artist_id)
+            .bind(listener_id)
+            .bind(listened_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::error!("Qualified music play insert failed: {err}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not record this play.",
+                )
+            })?;
+            inserted.rows_affected() > 0
+        } else {
+            false
+        };
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!("Music heartbeat commit failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save playback progress.",
+        )
+    })?;
+
+    Ok(Json(json!({
+        "qualified": already_qualified || newly_qualified,
+        "play_recorded": play_recorded,
+        "listened_ms": listened_ms,
+        "required_listen_ms": required_ms,
+        "credited_ms": credited_ms
+    })))
+}
+
 pub fn router(db: PgPool) -> Router {
+    start_scheduled_release_publisher(db.clone());
+
     Router::new()
         .route("/v1/music/tracks/:track_id/stream", get(stream_track))
+        .route(
+            "/v1/music/tracks/:track_id/play-session",
+            axum::routing::post(start_music_play_session),
+        )
+        .route(
+            "/v1/music/play-sessions/heartbeat",
+            axum::routing::post(music_play_heartbeat),
+        )
         .route("/v1/music/artist", axum::routing::post(save_artist))
         .route("/v1/music/artist/me", get(get_artist))
+        .route("/v1/music/library", get(list_music_library))
+        .route("/v1/music/discover", get(discover_public_music))
         .route(
             "/v1/music/releases",
             get(list_releases).post(create_release),
@@ -2544,6 +3600,10 @@ pub fn router(db: PgPool) -> Router {
         .route(
             "/v1/music/releases/:release_id/publish",
             axum::routing::post(publish_release),
+        )
+        .route(
+            "/v1/music/releases/:release_id/schedule",
+            axum::routing::post(schedule_release).delete(cancel_release_schedule),
         )
         .route(
             "/v1/music/tracks/:track_id/lyrics/:language_code",
@@ -2588,6 +3648,63 @@ pub fn router(db: PgPool) -> Router {
         )
         .layer(DefaultBodyLimit::max(105 * 1024 * 1024))
         .with_state(db)
+}
+
+#[cfg(test)]
+mod music_play_analytics_tests {
+    use super::*;
+
+    #[test]
+    fn normal_tracks_require_thirty_seconds() {
+        assert_eq!(qualified_music_listen_threshold(240_000), 30_000);
+        assert_eq!(qualified_music_listen_threshold(60_000), 30_000);
+        assert_eq!(qualified_music_listen_threshold(300_000), 30_000);
+    }
+
+    #[test]
+    fn short_tracks_require_half_the_duration() {
+        assert_eq!(qualified_music_listen_threshold(59_000), 29_500);
+        assert_eq!(qualified_music_listen_threshold(10_000), 5_000);
+        assert_eq!(qualified_music_listen_threshold(1_000), 500);
+        assert_eq!(qualified_music_listen_threshold(1), 1);
+    }
+
+    #[test]
+    fn normal_playback_progress_receives_time_credit() {
+        assert_eq!(music_listen_credit(5_000, 10_000, 15_000, true), 5_000);
+        assert_eq!(music_listen_credit(8_000, 20_000, 26_000, true), 6_000);
+    }
+
+    #[test]
+    fn paused_playback_receives_no_credit() {
+        assert_eq!(music_listen_credit(5_000, 10_000, 15_000, false), 0);
+    }
+
+    #[test]
+    fn backwards_seeks_receive_no_credit() {
+        assert_eq!(music_listen_credit(5_000, 20_000, 8_000, true), 0);
+        assert_eq!(music_listen_credit(5_000, 10_000, 10_000, true), 0);
+    }
+
+    #[test]
+    fn implausible_forward_seeks_receive_no_credit() {
+        assert_eq!(music_listen_credit(5_000, 0, 20_000, true), 0);
+        assert_eq!(music_listen_credit(30_000, 0, 40_000, true), 0);
+    }
+
+    #[test]
+    fn heartbeat_credit_is_capped_at_fifteen_seconds() {
+        assert_eq!(music_listen_credit(30_000, 0, 30_000, true), 15_000);
+    }
+
+    #[test]
+    fn session_token_hash_is_fixed_length_and_deterministic() {
+        let first = music_play_token_hash("test-session-token");
+        let second = music_play_token_hash("test-session-token");
+        assert_eq!(first.len(), 32);
+        assert_eq!(first, second);
+        assert_ne!(first, music_play_token_hash("another-session-token"));
+    }
 }
 
 #[cfg(test)]

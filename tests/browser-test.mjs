@@ -1,4 +1,5 @@
 import { chromium } from "playwright";
+import { createHmac } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
@@ -37,6 +38,96 @@ async function browserApi(page, path, method = "GET", data = undefined) {
         try { payload = raw ? JSON.parse(raw) : {}; } catch {}
         return { status: response.status, ok: response.ok, data: payload };
     }, { api: API, path, method, data });
+}
+
+
+function decodeBase32(secret) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = 0;
+    let value = 0;
+    const bytes = [];
+
+    for (const char of secret.replace(/=+$/g, "").toUpperCase()) {
+        const digit = alphabet.indexOf(char);
+        if (digit < 0) throw new Error("Invalid Base32 authenticator secret.");
+        value = (value << 5) | digit;
+        bits += 5;
+        if (bits >= 8) {
+            bytes.push((value >>> (bits - 8)) & 255);
+            bits -= 8;
+            value &= (1 << bits) - 1;
+        }
+    }
+
+    return Buffer.from(bytes);
+}
+
+function totpCodeFromSecret(secret, time = Date.now()) {
+    const counter = BigInt(Math.floor(time / 30000));
+    const message = Buffer.alloc(8);
+    message.writeBigUInt64BE(counter);
+
+    const digest = createHmac("sha1", decodeBase32(secret))
+        .update(message)
+        .digest();
+
+    const offset = digest[digest.length - 1] & 0x0f;
+    const binary = (
+        ((digest[offset] & 0x7f) << 24) |
+        ((digest[offset + 1] & 0xff) << 16) |
+        ((digest[offset + 2] & 0xff) << 8) |
+        (digest[offset + 3] & 0xff)
+    ) >>> 0;
+
+    return String(binary % 1000000).padStart(6, "0");
+}
+
+async function assertPageFitsViewport(page, width) {
+    const metrics = await page.evaluate(() => ({
+        viewport: document.documentElement.clientWidth,
+        document: Math.max(
+            document.documentElement.scrollWidth,
+            document.body.scrollWidth
+        )
+    }));
+
+    if (metrics.document > metrics.viewport + 1) {
+        throw new Error(
+            `Horizontal page overflow at ${width}px: ` +
+            `document ${metrics.document}px, viewport ${metrics.viewport}px.`
+        );
+    }
+
+    console.log(`PASS: Page fits ${width}px viewport.`);
+}
+
+async function assertModalFitsViewport(page, width, label) {
+    const metrics = await page.locator("#modalContent").evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        const controls = [...element.querySelectorAll("input, button")].map(item => {
+            const box = item.getBoundingClientRect();
+            return { left: box.left, right: box.right };
+        });
+
+        return {
+            left: rect.left,
+            right: rect.right,
+            scrollWidth: element.scrollWidth,
+            clientWidth: element.clientWidth,
+            controls
+        };
+    });
+
+    if (
+        metrics.left < -1 ||
+        metrics.right > width + 1 ||
+        metrics.scrollWidth > metrics.clientWidth + 2 ||
+        metrics.controls.some(item => item.left < -1 || item.right > width + 1)
+    ) {
+        throw new Error(`The ${label} modal does not fit the ${width}px viewport.`);
+    }
+
+    console.log(`PASS: ${label} modal fits ${width}px viewport.`);
 }
 
 async function waitForVerificationToken(targetEmail) {
@@ -101,6 +192,14 @@ try {
 
     await page.locator("#composeText").waitFor({ state: "visible", timeout: 10000 });
 
+    console.log("Checking automated responsive viewport layouts...");
+    for (const width of [320, 360, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.waitForTimeout(100);
+        await assertPageFitsViewport(page, width);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+
     console.log("Opening account registration...");
     await page.locator("#accountButton").click();
     await page.locator("#authSwitch").click();
@@ -140,7 +239,7 @@ try {
     }
     console.log("PASS: Unverified login rejected.");
 
-    console.log("Waiting for the verification email in Mailpit...");
+    console.log("Waiting for the verification email in the local development mailbox...");
     const verificationToken = await waitForVerificationToken(email);
 
     console.log("Opening verification link...");
@@ -187,6 +286,140 @@ try {
         throw new Error("Session cookie missing or not HttpOnly.");
     }
     console.log("PASS: Session cookie is HttpOnly.");
+
+
+    console.log("\nTesting authenticator enrollment and recovery...");
+    await page.locator("#accountButton").click();
+    await page.locator("#manageAuthenticator").click();
+    await page.locator("#totpSetupForm").waitFor({ state: "visible", timeout: 10000 });
+
+    // Check that the account-security form stays inside a narrow mobile viewport.
+    await page.setViewportSize({ width: 320, height: 900 });
+    await assertModalFitsViewport(page, 320, "Authenticator setup");
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    await page.locator("#totpSetupPassword").fill(password);
+    await page.locator("#totpSetupSubmit").click();
+    await page.locator("#totpConfirmForm").waitFor({ state: "visible", timeout: 10000 });
+
+    const authenticatorSecret = (
+        await page.locator(".totp-secret").textContent()
+    )?.trim();
+
+    if (!authenticatorSecret) {
+        throw new Error("Authenticator setup did not display a secret.");
+    }
+
+    await page.locator("#totpConfirmCode").fill(
+        totpCodeFromSecret(authenticatorSecret)
+    );
+    await page.locator("#totpConfirmSubmit").click();
+    await page.locator("#totpRecoveryDone").waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+
+    const recoveryCodes = await page.locator(".totp-recovery-list code").allTextContents();
+    if (recoveryCodes.length !== 10 || recoveryCodes.some(code => !code.trim())) {
+        throw new Error(`Expected 10 recovery codes; received ${recoveryCodes.length}.`);
+    }
+    console.log("PASS: Authenticator enabled and ten recovery codes displayed once.");
+
+    // Check recovery-code modal layout at phone-sized widths.
+    await assertModalFitsViewport(page, 390, "Recovery codes");
+    await page.setViewportSize({ width: 320, height: 900 });
+    await assertModalFitsViewport(page, 320, "Recovery codes");
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    await page.locator("#totpRecoveryDone").click();
+    await page.locator("#totpSettingsClose").waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+    await page.locator("#totpSettingsClose").click();
+
+    // Wait until the next TOTP period so a code used to confirm enrollment
+    // cannot be mistaken for a replay during the first login.
+    const nextPeriod = (Math.floor(Date.now() / 30000) + 1) * 30000 + 1200;
+    if (nextPeriod > Date.now()) {
+        await page.waitForTimeout(nextPeriod - Date.now());
+    }
+
+    console.log("Testing password plus authenticator-code login...");
+    await page.locator("#accountButton").click();
+    await page.locator("#signOut").click();
+    await page.locator("#accountButton").click();
+    await page.locator("#authEmail").fill(email);
+    await page.locator("#authPassword").fill(password);
+    await page.locator("#authSubmit").click();
+
+    await page.locator("#totpLoginForm").waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+    await page.setViewportSize({ width: 320, height: 900 });
+    await assertModalFitsViewport(page, 320, "Two-step login");
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    await page.locator("#totpLoginCode").fill(
+        totpCodeFromSecret(authenticatorSecret)
+    );
+    await page.locator("#totpLoginSubmit").click();
+
+    await page.waitForFunction(
+        () => document.querySelector("#accountButton")?.textContent?.trim().startsWith("@"),
+        { timeout: 15000 }
+    );
+    console.log("PASS: Two-step login accepted a valid authenticator code.");
+
+    console.log("Testing one-time recovery-code login...");
+    await page.locator("#accountButton").click();
+    await page.locator("#signOut").click();
+    await page.locator("#accountButton").click();
+    await page.locator("#authEmail").fill(email);
+    await page.locator("#authPassword").fill(password);
+    await page.locator("#authSubmit").click();
+
+    await page.locator("#totpLoginForm").waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+    await page.locator("#totpLoginCode").fill(recoveryCodes[0].trim());
+    await page.locator("#totpLoginSubmit").click();
+
+    await page.waitForFunction(
+        () => document.querySelector("#accountButton")?.textContent?.trim().startsWith("@"),
+        { timeout: 15000 }
+    );
+    console.log("PASS: One-time recovery code completed sign-in.");
+
+    console.log("Testing password-confirmed authenticator disable...");
+    await page.locator("#accountButton").click();
+    await page.locator("#manageAuthenticator").click();
+    await page.locator("#totpDisableForm").waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+
+    const remainingBeforeDisable = await page.locator(".totp-status").innerText();
+    if (!remainingBeforeDisable.includes("9 recovery codes")) {
+        throw new Error("Recovery-code login did not consume exactly one recovery code.");
+    }
+
+    await page.locator("#totpDisablePassword").fill(password);
+    await page.locator("#totpDisableCode").fill(recoveryCodes[1].trim());
+    await page.locator("#totpDisableSubmit").click();
+
+    await page.waitForFunction(
+        () => document.querySelector(".totp-status strong")?.textContent?.trim() === "Not enabled",
+        { timeout: 15000 }
+    );
+    console.log("PASS: Authenticator disabled with password and a second recovery code.");
+
+    // Leave the test account signed in, with authenticator disabled, for the
+    // existing post, notification, and logout tests below.
+    await page.locator("#totpSettingsClose").click();
+    await page.setViewportSize({ width: 1280, height: 900 });
 
 
     console.log("Writing authenticated test post...");
@@ -362,11 +595,25 @@ try {
     }
     console.log("PASS: Like notification opened the exact original post.");
 
+    console.log("Reopening notifications to mark them as read...");
+    await page.locator("#notificationsButton").click();
+    await page.getByRole("heading", {
+        name: "Notifications",
+        exact: true
+    }).waitFor({ timeout: 10000 });
+
+    const markReadButton = page.locator("#markNotificationsRead");
+    await markReadButton.waitFor({
+        state: "visible",
+        timeout: 10000
+    });
+    await markReadButton.click();
+
     await page.waitForFunction(
         () => document.querySelector("#notificationCount")?.hidden === true,
         { timeout: 10000 }
     );
-    console.log("PASS: Opening notifications clears the unread badge.");
+    console.log("PASS: Explicit mark-as-read action clears the unread badge.");
 
     const readState = await browserApi(page, "/v1/notifications");
     if (!readState.ok || Number(readState.data.unread_count) !== 0) {

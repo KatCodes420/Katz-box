@@ -90,6 +90,7 @@ struct ReorderItems {
 #[derive(Debug, Deserialize)]
 struct ListQuery {
     playlist_type: Option<String>,
+    q: Option<String>,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -296,6 +297,21 @@ async fn discover(
         }
     }
 
+    let search = query
+        .q
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    if search
+        .as_ref()
+        .map_or(false, |value| value.chars().count() > 120)
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Search query must be 120 characters or fewer.",
+        ));
+    }
+
     let playlists = sqlx::query_as::<_, Playlist>(
         r#"
         SELECT p.id, p.public_id::text AS public_id, p.owner_id, p.title,
@@ -303,16 +319,24 @@ async fn discover(
                p.created_at::text AS created_at, p.updated_at::text AS updated_at,
                (SELECT COUNT(*) FROM playlist_followers pf WHERE pf.playlist_id=p.id) AS follower_count,
                EXISTS(SELECT 1 FROM playlist_followers pf
-                      WHERE pf.playlist_id=p.id AND pf.user_id=$2) AS is_following,
-               (p.owner_id=$2) AS is_owner
+                      WHERE pf.playlist_id=p.id AND pf.user_id=$3) AS is_following,
+               (p.owner_id=$3) AS is_owner
         FROM playlists p
         WHERE p.visibility='public'
           AND ($1::text IS NULL OR p.playlist_type=$1)
-        ORDER BY p.updated_at DESC
+          AND (
+              $2::text IS NULL
+              OR p.title ILIKE '%' || $2 || '%'
+              OR COALESCE(p.description, '') ILIKE '%' || $2 || '%'
+          )
+        ORDER BY (SELECT COUNT(*) FROM playlist_followers pf
+                  WHERE pf.playlist_id=p.id) DESC,
+                 p.updated_at DESC, p.id DESC
         LIMIT 100
         "#,
     )
     .bind(query.playlist_type)
+    .bind(search)
     .bind(viewer.unwrap_or(-1))
     .fetch_all(&db)
     .await

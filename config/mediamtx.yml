@@ -1,0 +1,38 @@
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: yes
+rtspAddress: 127.0.0.1:8554
+webrtc: no
+srt: no
+moq: no
+
+rtmp: yes
+rtmpAddress: 127.0.0.1:1935
+
+hls: yes
+hlsAddress: 127.0.0.1:8888
+hlsAlwaysRemux: yes
+hlsVariant: fmp4
+hlsSegmentCount: 6
+hlsSegmentDuration: 2s
+
+authMethod: http
+authHTTPAddress: http://127.0.0.1:3000/v1/internal/mediamtx/auth
+
+pathDefaults:
+  runOnAvailable: ./scripts/mediamtx-live.sh
+  runOnAvailableRestart: no
+  runOnUnavailable: ./scripts/mediamtx-hook.sh ended
+
+paths:
+  "~^live/[0-9]+$":
+    record: yes
+    recordPath: ./var/video-private/live-recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z
+    recordFormat: fmp4
+    recordPartDuration: 1s
+    recordMaxPartSize: 50M
+    recordSegmentDuration: 30m
+    recordDeleteAfter: 0s
+    runOnRecordSegmentComplete: ./scripts/mediamtx-recording-hook.py
+  all:

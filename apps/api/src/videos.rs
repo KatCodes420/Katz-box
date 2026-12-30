@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::get,
@@ -235,6 +235,7 @@ async fn probe_video(path: &std::path::Path, extension: &str) -> Result<i64, Api
                 "json",
             ])
             .arg(path)
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -311,8 +312,30 @@ struct Video {
     duration_ms: Option<i64>,
     visibility: String,
     is_short: bool,
+    live_broadcast_id: Option<i64>,
     view_count: i64,
     status: String,
+    created_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+struct OwnedVideo {
+    id: i64,
+    user_id: i64,
+    title: String,
+    description: String,
+    source_format: String,
+    source_bytes: i64,
+    duration_ms: Option<i64>,
+    visibility: String,
+    is_short: bool,
+    live_broadcast_id: Option<i64>,
+    view_count: i64,
+    status: String,
+    processing_attempts: i32,
+    processing_error: Option<String>,
+    scheduled_publish_at: Option<String>,
+    scheduled_visibility: Option<String>,
     created_at: String,
 }
 
@@ -323,6 +346,8 @@ async fn probe_video_dimensions(path: &std::path::Path) -> Result<(i32, i32), Ap
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-select_streams",
                 "v:0",
                 "-show_entries",
@@ -539,7 +564,7 @@ async fn upload_video(
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                 CASE WHEN $8 = 'private' THEN NULL ELSE NOW() END)
         RETURNING id, user_id, title, description, source_format,
-                  source_bytes, duration_ms, visibility, is_short, view_count, status,
+                  source_bytes, duration_ms, visibility, is_short, live_broadcast_id, view_count, status,
                   created_at::text AS created_at
         "#,
     )
@@ -576,11 +601,87 @@ async fn upload_video(
     }
 }
 
+#[derive(Deserialize)]
+struct PublicVideoSearchParams {
+    q: Option<String>,
+}
+
+#[derive(Serialize, FromRow)]
+struct PublicVideoSearchResult {
+    id: i64,
+    user_id: i64,
+    title: String,
+    description: String,
+    source_format: String,
+    source_bytes: i64,
+    duration_ms: Option<i64>,
+    visibility: String,
+    is_short: bool,
+    live_broadcast_id: Option<i64>,
+    view_count: i64,
+    status: String,
+    created_at: String,
+    username: String,
+}
+
+async fn search_public_videos(
+    State(db): State<PgPool>,
+    Query(params): Query<PublicVideoSearchParams>,
+) -> Result<Json<Vec<PublicVideoSearchResult>>, ApiError> {
+    let query = params
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if query.is_some_and(|value| value.chars().count() > 120) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Search text cannot exceed 120 characters.",
+        ));
+    }
+
+    let results = sqlx::query_as::<_, PublicVideoSearchResult>(
+        r#"
+        SELECT v.id, v.user_id, v.title, v.description,
+               v.source_format, v.source_bytes, v.duration_ms,
+               v.visibility, v.is_short, v.live_broadcast_id,
+               v.view_count, v.status,
+               v.created_at::text AS created_at,
+               u.username
+        FROM videos v
+        JOIN users u ON u.id = v.user_id
+        WHERE v.status = 'ready'
+          AND v.visibility = 'public'
+          AND (
+              $1::text IS NULL
+              OR v.title ILIKE '%' || $1 || '%'
+              OR v.description ILIKE '%' || $1 || '%'
+              OR u.username ILIKE '%' || $1 || '%'
+          )
+        ORDER BY v.published_at DESC NULLS LAST, v.id DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(query)
+    .fetch_all(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Public video search failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not search public videos.",
+        )
+    })?;
+
+    Ok(Json(results))
+}
+
 async fn list_public(State(db): State<PgPool>) -> Result<Json<Vec<Video>>, ApiError> {
     let videos = sqlx::query_as::<_, Video>(
         r#"
         SELECT id, user_id, title, description, source_format,
-               source_bytes, duration_ms, visibility, is_short, view_count, status,
+               source_bytes, duration_ms, visibility, is_short, live_broadcast_id, view_count, status,
                created_at::text AS created_at
         FROM videos
         WHERE status = 'ready' AND visibility = 'public'
@@ -602,7 +703,7 @@ async fn list_shorts(State(db): State<PgPool>) -> Result<Json<Vec<Video>>, ApiEr
     let videos = sqlx::query_as::<_, Video>(
         r#"
         SELECT id, user_id, title, description, source_format,
-               source_bytes, duration_ms, visibility, is_short, view_count, status,
+               source_bytes, duration_ms, visibility, is_short, live_broadcast_id, view_count, status,
                created_at::text AS created_at
         FROM videos
         WHERE status = 'ready'
@@ -625,13 +726,16 @@ async fn list_shorts(State(db): State<PgPool>) -> Result<Json<Vec<Video>>, ApiEr
 async fn list_mine(
     State(db): State<PgPool>,
     headers: HeaderMap,
-) -> Result<Json<Vec<Video>>, ApiError> {
+) -> Result<Json<Vec<OwnedVideo>>, ApiError> {
     let (user_id, _) = require_user(&db, &headers).await?;
 
-    let videos = sqlx::query_as::<_, Video>(
+    let videos = sqlx::query_as::<_, OwnedVideo>(
         r#"
         SELECT id, user_id, title, description, source_format,
-               source_bytes, duration_ms, visibility, is_short, view_count, status,
+               source_bytes, duration_ms, visibility, is_short, live_broadcast_id,
+               view_count, status, processing_attempts, processing_error,
+               scheduled_publish_at::text AS scheduled_publish_at,
+               scheduled_visibility,
                created_at::text AS created_at
         FROM videos
         WHERE user_id = $1 AND status <> 'removed'
@@ -660,7 +764,7 @@ async fn list_channel(
     let videos = sqlx::query_as::<_, Video>(
         r#"
         SELECT v.id, v.user_id, v.title, v.description, v.source_format,
-               v.source_bytes, v.duration_ms, v.visibility, v.is_short, v.view_count, v.status,
+               v.source_bytes, v.duration_ms, v.visibility, v.is_short, v.live_broadcast_id, v.view_count, v.status,
                v.created_at::text AS created_at
         FROM videos v
         JOIN users u ON u.id = v.user_id
@@ -1304,6 +1408,113 @@ fn valid_webvtt(content: &str) -> bool {
         || remainder.starts_with('\t')
 }
 
+fn parse_srt_timestamp(value: &str) -> Option<u64> {
+    let separator = value.rfind(|c| c == ',' || c == '.')?;
+    let clock = &value[..separator];
+    let millis = &value[separator + 1..];
+
+    if millis.len() != 3 || !millis.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let parts: Vec<&str> = clock.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+
+    let hours: u64 = parts[0].parse().ok()?;
+    let minutes: u64 = parts[1].parse().ok()?;
+    let seconds: u64 = parts[2].parse().ok()?;
+    let milliseconds: u64 = millis.parse().ok()?;
+
+    if parts[0].is_empty()
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || minutes >= 60
+        || seconds >= 60
+    {
+        return None;
+    }
+
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(milliseconds)
+}
+
+fn format_vtt_timestamp(milliseconds: u64) -> String {
+    let hours = milliseconds / 3_600_000;
+    let minutes = (milliseconds / 60_000) % 60;
+    let seconds = (milliseconds / 1_000) % 60;
+    let millis = milliseconds % 1_000;
+
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}
+
+fn convert_srt_to_webvtt(content: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    if content.contains('\0') {
+        return None;
+    }
+
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut output = String::from("WEBVTT\n\n");
+    let mut cue_count = 0usize;
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+
+        if lines.is_empty() {
+            continue;
+        }
+
+        let timing_index = if lines[0].contains("-->") {
+            0
+        } else if lines.len() > 1
+            && lines[0].trim().bytes().all(|b| b.is_ascii_digit())
+            && lines[1].contains("-->")
+        {
+            1
+        } else {
+            return None;
+        };
+
+        let (start, end) = lines[timing_index].split_once("-->")?;
+        let start_ms = parse_srt_timestamp(start.trim())?;
+        let end_ms = parse_srt_timestamp(end.trim())?;
+
+        if end_ms < start_ms || timing_index + 1 >= lines.len() {
+            return None;
+        }
+
+        output.push_str(&format!(
+            "{} --> {}\n",
+            format_vtt_timestamp(start_ms),
+            format_vtt_timestamp(end_ms)
+        ));
+
+        for line in &lines[timing_index + 1..] {
+            output.push_str(line);
+            output.push('\n');
+        }
+
+        output.push('\n');
+        cue_count += 1;
+    }
+
+    if cue_count == 0 {
+        return None;
+    }
+
+    Some(output)
+}
+
 fn random_subtitle_key() -> String {
     let mut random = [0u8; 32];
     OsRng.fill_bytes(&mut random);
@@ -1381,6 +1592,7 @@ async fn upload_video_subtitle(
     let mut label: Option<String> = None;
     let mut is_default = false;
     let mut default_seen = false;
+    let mut subtitle_format: Option<String> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -1464,12 +1676,18 @@ async fn upload_video_subtitle(
                 let filename = field.file_name().unwrap_or("").to_owned();
                 let extension = filename.rsplit('.').next().unwrap_or("");
 
-                if !extension.eq_ignore_ascii_case("vtt") {
+                let format = if extension.eq_ignore_ascii_case("vtt") {
+                    "vtt"
+                } else if extension.eq_ignore_ascii_case("srt") {
+                    "srt"
+                } else {
                     return Err(error(
                         StatusCode::BAD_REQUEST,
-                        "Subtitles must use the WebVTT .vtt format.",
+                        "Subtitle files must use the .vtt or .srt format.",
                     ));
-                }
+                };
+
+                subtitle_format = Some(format.to_owned());
 
                 let mut bytes = Vec::new();
                 let mut field = field;
@@ -1508,8 +1726,8 @@ async fn upload_video_subtitle(
         language_code.ok_or_else(|| error(StatusCode::BAD_REQUEST, "Language is required."))?;
     let label =
         label.ok_or_else(|| error(StatusCode::BAD_REQUEST, "Subtitle label is required."))?;
-    let file_bytes =
-        file_bytes.ok_or_else(|| error(StatusCode::BAD_REQUEST, "A VTT file is required."))?;
+    let file_bytes = file_bytes
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "A VTT or SRT file is required."))?;
 
     let content = std::str::from_utf8(&file_bytes).map_err(|_| {
         error(
@@ -1518,12 +1736,40 @@ async fn upload_video_subtitle(
         )
     })?;
 
-    if !valid_webvtt(content) {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Invalid WebVTT file. It must start with the WEBVTT signature.",
-        ));
-    }
+    let storage_bytes = match subtitle_format.as_deref() {
+        Some("srt") => {
+            let converted = convert_srt_to_webvtt(content).ok_or_else(|| {
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid SRT file. Check cue numbers, timestamps, and subtitle text.",
+                )
+            })?;
+
+            let bytes = converted.into_bytes();
+            if bytes.len() > MAX_SUBTITLE_BYTES {
+                return Err(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Converted subtitles exceed the 2 MB limit.",
+                ));
+            }
+            bytes
+        }
+        Some("vtt") => {
+            if !valid_webvtt(content) {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid WebVTT file. It must start with the WEBVTT signature.",
+                ));
+            }
+            file_bytes
+        }
+        _ => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Unsupported subtitle format.",
+            ));
+        }
+    };
 
     let storage_key = random_subtitle_key();
     let path = dir.join(&storage_key);
@@ -1545,7 +1791,7 @@ async fn upload_video_subtitle(
     })?;
 
     let save_result = async {
-        output.write_all(&file_bytes).await?;
+        output.write_all(&storage_bytes).await?;
         output.sync_all().await?;
         Ok::<(), std::io::Error>(())
     }
@@ -2001,6 +2247,725 @@ async fn stream_video(
 }
 
 #[derive(Deserialize)]
+struct UpdateLiveReplayDetails {
+    title: String,
+    description: String,
+}
+
+async fn update_live_replay_details(
+    State(db): State<PgPool>,
+    Path(video_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateLiveReplayDetails>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    let title = input.title.trim().to_owned();
+    let description = input.description.trim().to_owned();
+
+    if title.is_empty() || title.chars().count() > 160 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Replay title must contain between 1 and 160 characters.",
+        ));
+    }
+
+    if description.chars().count() > 3000 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Replay description cannot exceed 3000 characters.",
+        ));
+    }
+
+    let result = sqlx::query(
+        r#"
+        UPDATE videos
+        SET title=$3,
+            description=$4,
+            updated_at=NOW()
+        WHERE id=$1
+          AND user_id=$2
+          AND live_broadcast_id IS NOT NULL
+          AND status NOT IN ('removed', 'hidden')
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .bind(&title)
+    .bind(&description)
+    .execute(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Livestream replay details update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update replay details.",
+        )
+    })?;
+
+    if result.rows_affected() == 0 {
+        return Err(error(StatusCode::NOT_FOUND, "Replay not found."));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "title": title,
+        "description": description
+    })))
+}
+
+async fn update_live_broadcast_replay_details(
+    State(db): State<PgPool>,
+    Path(broadcast_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateLiveReplayDetails>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if broadcast_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid livestream ID."));
+    }
+
+    let title = input.title.trim().to_owned();
+    let description = input.description.trim().to_owned();
+
+    if title.is_empty() || title.chars().count() > 160 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Replay title must contain between 1 and 160 characters.",
+        ));
+    }
+
+    if description.chars().count() > 3000 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Replay description cannot exceed 3000 characters.",
+        ));
+    }
+
+    let mut tx = db.begin().await.map_err(|err| {
+        tracing::error!("Could not begin livestream replay update: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update livestream replay details.",
+        )
+    })?;
+
+    let broadcast_result = sqlx::query(
+        r#"
+        UPDATE live_broadcasts
+        SET title = $3,
+            description = $4,
+            updated_at = NOW()
+        WHERE id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(broadcast_id)
+    .bind(user_id)
+    .bind(&title)
+    .bind(&description)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Livestream metadata update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update livestream details.",
+        )
+    })?;
+
+    if broadcast_result.rows_affected() == 0 {
+        let _ = tx.rollback().await;
+        return Err(error(StatusCode::NOT_FOUND, "Livestream not found."));
+    }
+
+    let replay_result = sqlx::query(
+        r#"
+        UPDATE videos
+        SET title = $3,
+            description = $4,
+            updated_at = NOW()
+        WHERE live_broadcast_id = $1
+          AND user_id = $2
+          AND status NOT IN ('removed', 'hidden')
+        "#,
+    )
+    .bind(broadcast_id)
+    .bind(user_id)
+    .bind(&title)
+    .bind(&description)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Livestream replay segment update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update replay segments.",
+        )
+    })?;
+
+    let updated_segments = replay_result.rows_affected();
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!("Livestream replay update commit failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save livestream replay details.",
+        )
+    })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "broadcast_id": broadcast_id,
+        "title": title,
+        "description": description,
+        "updated_segments": updated_segments
+    })))
+}
+
+#[derive(Deserialize)]
+struct LiveReplayProgressInput {
+    video_id: i64,
+    #[serde(rename = "current_time")]
+    current_time_seconds: f64,
+}
+
+async fn get_live_replay_progress(
+    State(db): State<PgPool>,
+    Path(broadcast_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if broadcast_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid livestream ID."));
+    }
+
+    let record = sqlx::query_as::<_, (i64, f64, i64)>(
+        r#"
+        SELECT p.video_id,
+               p.current_time_seconds,
+               FLOOR(EXTRACT(EPOCH FROM p.updated_at) * 1000)::BIGINT
+        FROM live_replay_progress p
+        JOIN videos v ON v.id = p.video_id
+        WHERE p.user_id = $1
+          AND p.broadcast_id = $2
+          AND v.live_broadcast_id = $2
+          AND v.status = 'ready'
+          AND (v.visibility <> 'private' OR v.user_id = $1)
+        "#,
+    )
+    .bind(user_id)
+    .bind(broadcast_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Live replay progress lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not load replay progress.",
+        )
+    })?;
+
+    let progress = record.map(|(video_id, current_time, updated_at)| {
+        json!({
+            "broadcast_id": broadcast_id,
+            "video_id": video_id,
+            "current_time": current_time,
+            "updated_at": updated_at
+        })
+    });
+
+    Ok(Json(json!({"progress": progress})))
+}
+
+async fn save_live_replay_progress(
+    State(db): State<PgPool>,
+    Path(broadcast_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<LiveReplayProgressInput>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if broadcast_id <= 0 || input.video_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid replay progress."));
+    }
+
+    if !input.current_time_seconds.is_finite()
+        || input.current_time_seconds < 0.0
+        || input.current_time_seconds > 7200.0
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Replay position must be between 0 and 7200 seconds.",
+        ));
+    }
+
+    let video = sqlx::query_as::<_, (i64, String, String, Option<i64>)>(
+        r#"
+        SELECT user_id, visibility, status, duration_ms
+        FROM videos
+        WHERE id = $1 AND live_broadcast_id = $2
+        "#,
+    )
+    .bind(input.video_id)
+    .bind(broadcast_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Replay progress video lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not validate replay segment.",
+        )
+    })?
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Replay segment not found."))?;
+
+    let (owner_id, visibility, status, duration_ms) = video;
+
+    if status != "ready" {
+        return Err(error(StatusCode::CONFLICT, "Replay segment is not ready."));
+    }
+
+    if visibility == "private" && owner_id != user_id {
+        return Err(error(StatusCode::NOT_FOUND, "Replay segment not found."));
+    }
+
+    if let Some(duration_ms) = duration_ms {
+        if duration_ms > 0 && input.current_time_seconds > duration_ms as f64 / 1000.0 + 5.0 {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Replay position exceeds the segment duration.",
+            ));
+        }
+    }
+
+    let updated_at = sqlx::query_scalar::<_, i64>(
+        r#"
+        INSERT INTO live_replay_progress (
+            user_id, broadcast_id, video_id, current_time_seconds, updated_at
+        )
+        VALUES ($1, $2, $3, $4, NOW())
+        ON CONFLICT (user_id, broadcast_id)
+        DO UPDATE SET
+            video_id = EXCLUDED.video_id,
+            current_time_seconds = EXCLUDED.current_time_seconds,
+            updated_at = NOW()
+        RETURNING FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT
+        "#,
+    )
+    .bind(user_id)
+    .bind(broadcast_id)
+    .bind(input.video_id)
+    .bind(input.current_time_seconds)
+    .fetch_one(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Live replay progress save failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save replay progress.",
+        )
+    })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "broadcast_id": broadcast_id,
+        "video_id": input.video_id,
+        "current_time": input.current_time_seconds,
+        "updated_at": updated_at
+    })))
+}
+
+async fn delete_live_replay_progress(
+    State(db): State<PgPool>,
+    Path(broadcast_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if broadcast_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid livestream ID."));
+    }
+
+    sqlx::query("DELETE FROM live_replay_progress WHERE user_id = $1 AND broadcast_id = $2")
+        .bind(user_id)
+        .bind(broadcast_id)
+        .execute(&db)
+        .await
+        .map_err(|err| {
+            tracing::error!("Live replay progress deletion failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not clear replay progress.",
+            )
+        })?;
+
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn ensure_replay_publishable(
+    db: &PgPool,
+    broadcast_id: i64,
+    user_id: i64,
+) -> Result<(), ApiError> {
+    let record = sqlx::query_as::<_, (String, bool, bool)>(
+        r#"
+        SELECT b.status,
+               EXISTS (
+                   SELECT 1 FROM videos v
+                   WHERE v.live_broadcast_id = b.id
+                     AND v.user_id = b.user_id
+                     AND v.status NOT IN ('removed', 'hidden')
+               ),
+               NOT EXISTS (
+                   SELECT 1 FROM videos v
+                   WHERE v.live_broadcast_id = b.id
+                     AND v.user_id = b.user_id
+                     AND v.status NOT IN ('ready', 'removed', 'hidden')
+               )
+        FROM live_broadcasts b
+        WHERE b.id = $1 AND b.user_id = $2
+        "#,
+    )
+    .bind(broadcast_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Replay publishing check failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not check replay publishing status.",
+        )
+    })?;
+
+    let Some((status, has_segments, all_ready)) = record else {
+        return Err(error(StatusCode::NOT_FOUND, "Livestream replay not found."));
+    };
+
+    if status != "ended" {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "End the broadcast before publishing its replay.",
+        ));
+    }
+
+    if !has_segments || !all_ready {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Wait for every replay segment to finish processing before publishing.",
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleVideoInput {
+    scheduled_at: String,
+    visibility: String,
+}
+
+async fn schedule_video(
+    State(db): State<PgPool>,
+    Path(video_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<ScheduleVideoInput>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if video_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid video ID."));
+    }
+
+    if !matches!(input.visibility.as_str(), "public" | "unlisted") {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Scheduled visibility must be public or unlisted.",
+        ));
+    }
+
+    let requested_time = input.scheduled_at.trim();
+    if requested_time.is_empty() || requested_time.len() > 64 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Provide a valid scheduled date and time.",
+        ));
+    }
+
+    let schedule_timestamp = sqlx::query_scalar::<_, String>("SELECT $1::timestamptz::text")
+        .bind(requested_time)
+        .fetch_one(&db)
+        .await
+        .map_err(|err| {
+            let invalid_timestamp = matches!(
+                &err,
+                sqlx::Error::Database(database_error)
+                    if matches!(
+                        database_error.code().as_deref(),
+                        Some("22007" | "22008" | "22009" | "22P02")
+                    )
+            );
+
+            if invalid_timestamp {
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "Scheduled time must be a valid ISO date and time.",
+                )
+            } else {
+                tracing::error!("Video schedule parsing failed: {err}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not validate scheduled time.",
+                )
+            }
+        })?;
+
+    let mut tx = db.begin().await.map_err(|err| {
+        tracing::error!("Video scheduling transaction failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule video.",
+        )
+    })?;
+
+    let current = sqlx::query_as::<_, (String, Option<i64>, Option<String>)>(
+        r#"
+        SELECT status, live_broadcast_id, scheduled_publish_at::text
+        FROM videos
+        WHERE id = $1 AND user_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Video schedule lock failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule video.",
+        )
+    })?
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "Video not found."))?;
+
+    if current.1.is_some() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Livestream replays use their existing replay publishing controls.",
+        ));
+    }
+
+    if !["processing", "ready"].contains(&current.0.as_str()) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Only videos that are processing or ready can be scheduled.",
+        ));
+    }
+
+    if current.2.is_some() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "This video already has a scheduled publication.",
+        ));
+    }
+
+    let time_is_valid = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT $1::timestamptz > NOW() + INTERVAL '1 minute'
+           AND $1::timestamptz <= NOW() + INTERVAL '365 days'
+        "#,
+    )
+    .bind(&schedule_timestamp)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Video schedule range check failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not validate scheduled time.",
+        )
+    })?;
+
+    if !time_is_valid {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Choose a time at least one minute in the future and within the next year.",
+        ));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE videos
+        SET visibility = 'private',
+            published_at = NULL,
+            scheduled_publish_at = $3::timestamptz,
+            scheduled_visibility = $4,
+            updated_at = NOW()
+        WHERE id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .bind(&schedule_timestamp)
+    .bind(&input.visibility)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!("Video schedule update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule video.",
+        )
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!("Video schedule commit failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not schedule video.",
+        )
+    })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "video_id": video_id,
+        "scheduled_publish_at": schedule_timestamp,
+        "scheduled_visibility": input.visibility,
+        "message": "Video scheduled. It will remain private until it is ready and the scheduled time arrives."
+    })))
+}
+
+async fn cancel_video_schedule(
+    State(db): State<PgPool>,
+    Path(video_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if video_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid video ID."));
+    }
+
+    let result = sqlx::query(
+        r#"
+        UPDATE videos
+        SET scheduled_publish_at = NULL,
+            scheduled_visibility = NULL,
+            visibility = 'private',
+            published_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND user_id = $2
+          AND scheduled_publish_at IS NOT NULL
+          AND status NOT IN ('removed', 'hidden')
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .execute(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Video schedule cancellation failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not cancel video schedule.",
+        )
+    })?;
+
+    if result.rows_affected() == 0 {
+        let owned = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM videos WHERE id = $1 AND user_id = $2)",
+        )
+        .bind(video_id)
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .map_err(|err| {
+            tracing::error!("Video schedule ownership check failed: {err}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify video.")
+        })?;
+
+        return if owned {
+            Err(error(
+                StatusCode::CONFLICT,
+                "This video does not have an active schedule.",
+            ))
+        } else {
+            Err(error(StatusCode::NOT_FOUND, "Video not found."))
+        };
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "Schedule cancelled. The video remains private."
+    })))
+}
+
+async fn publish_due_videos_once(db: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+
+    let due_ids = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT id
+        FROM videos
+        WHERE status = 'ready'
+          AND scheduled_publish_at IS NOT NULL
+          AND scheduled_publish_at <= NOW()
+          AND scheduled_visibility IN ('public', 'unlisted')
+        ORDER BY scheduled_publish_at, id
+        LIMIT 50
+        FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for video_id in due_ids {
+        let result = sqlx::query(
+            r#"
+            UPDATE videos
+            SET visibility = scheduled_visibility,
+                published_at = NOW(),
+                scheduled_publish_at = NULL,
+                scheduled_visibility = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status = 'ready'
+              AND scheduled_publish_at <= NOW()
+              AND scheduled_visibility IN ('public', 'unlisted')
+            "#,
+        )
+        .bind(video_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if result.rows_affected() == 1 {
+            tracing::info!("Published scheduled video {video_id}");
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+fn start_scheduled_video_publisher(db: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+
+        loop {
+            interval.tick().await;
+
+            if let Err(err) = publish_due_videos_once(&db).await {
+                tracing::error!("Scheduled video publisher failed: {err}");
+            }
+        }
+    });
+}
+
+#[derive(Deserialize)]
 struct UpdateVideoVisibility {
     visibility: String,
 }
@@ -2020,6 +2985,41 @@ async fn update_video_visibility(
         ));
     }
 
+    let current = sqlx::query_as::<_, (Option<i64>, bool)>(
+        "SELECT live_broadcast_id, scheduled_publish_at IS NOT NULL
+         FROM videos
+         WHERE id = $1 AND user_id = $2
+           AND status NOT IN ('removed', 'hidden')",
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Video visibility lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not check video visibility.",
+        )
+    })?;
+
+    let Some((live_broadcast_id, is_scheduled)) = current else {
+        return Err(error(StatusCode::NOT_FOUND, "Video not found."));
+    };
+
+    if is_scheduled {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Cancel the scheduled publication before changing visibility.",
+        ));
+    }
+
+    if input.visibility != "private" {
+        if let Some(broadcast_id) = live_broadcast_id {
+            ensure_replay_publishable(&db, broadcast_id, user_id).await?;
+        }
+    }
+
     let result = sqlx::query(
         r#"
         UPDATE videos
@@ -2031,6 +3031,7 @@ async fn update_video_visibility(
             updated_at = NOW()
         WHERE id = $1
           AND user_id = $2
+          AND scheduled_publish_at IS NULL
           AND status NOT IN ('removed', 'hidden')
         "#,
     )
@@ -2048,12 +3049,208 @@ async fn update_video_visibility(
     })?;
 
     if result.rows_affected() == 0 {
-        return Err(error(StatusCode::NOT_FOUND, "Video not found."));
+        return Err(error(
+            StatusCode::CONFLICT,
+            "The video changed or was scheduled. Refresh the channel and try again.",
+        ));
     }
 
     Ok(Json(json!({
         "ok": true,
         "visibility": input.visibility
+    })))
+}
+
+async fn update_replay_visibility(
+    State(db): State<PgPool>,
+    Path(broadcast_id): Path<i64>,
+    headers: HeaderMap,
+    Json(input): Json<UpdateVideoVisibility>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    if broadcast_id <= 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "Invalid livestream ID."));
+    }
+
+    if !matches!(input.visibility.as_str(), "private" | "unlisted" | "public") {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Visibility must be private, unlisted, or public.",
+        ));
+    }
+
+    if input.visibility != "private" {
+        ensure_replay_publishable(&db, broadcast_id, user_id).await?;
+    }
+
+    let result = sqlx::query(
+        r#"
+        UPDATE videos
+        SET visibility = $3,
+            published_at = CASE
+                WHEN $3 = 'public' AND visibility <> 'public' THEN NOW()
+                ELSE published_at
+            END,
+            updated_at = NOW()
+        WHERE live_broadcast_id = $1
+          AND user_id = $2
+          AND status NOT IN ('removed', 'hidden')
+        "#,
+    )
+    .bind(broadcast_id)
+    .bind(user_id)
+    .bind(&input.visibility)
+    .execute(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Replay visibility update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not update replay visibility.",
+        )
+    })?;
+
+    let updated_segments = result.rows_affected();
+    if updated_segments == 0 {
+        return Err(error(StatusCode::NOT_FOUND, "Livestream replay not found."));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "broadcast_id": broadcast_id,
+        "visibility": input.visibility,
+        "updated_segments": updated_segments
+    })))
+}
+
+async fn retry_live_replay_processing(
+    State(db): State<PgPool>,
+    Path(video_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _) = require_user(&db, &headers).await?;
+
+    let record = sqlx::query_as::<_, (String, bool)>(
+        r#"
+        SELECT v.source_storage_key,
+               EXISTS (
+                   SELECT 1
+                   FROM live_recording_segments s
+                   WHERE s.video_id = v.id
+                     AND s.broadcast_id = v.live_broadcast_id
+               )
+        FROM videos v
+        WHERE v.id = $1
+          AND v.user_id = $2
+          AND v.live_broadcast_id IS NOT NULL
+          AND v.status = 'failed'
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .fetch_optional(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Livestream replay retry lookup failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not check this replay.",
+        )
+    })?;
+
+    let Some((source_key, is_recorded_segment)) = record else {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            "Failed livestream replay not found.",
+        ));
+    };
+
+    if !is_recorded_segment || !valid_video_storage_key(&source_key) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "This recording cannot be retried.",
+        ));
+    }
+
+    let root = tokio::fs::canonicalize(storage_dir())
+        .await
+        .map_err(|err| {
+            tracing::error!("Replay storage lookup failed: {err}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Private recording storage is unavailable.",
+            )
+        })?;
+
+    let source_path = tokio::fs::canonicalize(root.join(&source_key))
+        .await
+        .map_err(|_| {
+            error(
+                StatusCode::CONFLICT,
+                "The original recording source is missing. This replay cannot be retried.",
+            )
+        })?;
+
+    if source_path.parent() != Some(root.as_path()) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "The original recording source is unavailable.",
+        ));
+    }
+
+    let metadata = tokio::fs::metadata(&source_path).await.map_err(|_| {
+        error(
+            StatusCode::CONFLICT,
+            "The original recording source is unavailable.",
+        )
+    })?;
+
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "The original recording source is empty or unavailable.",
+        ));
+    }
+
+    let result = sqlx::query(
+        r#"
+        UPDATE videos
+        SET status = 'processing',
+            processing_attempts = 0,
+            processing_error = NULL,
+            processing_claimed_at = NULL,
+            processing_claim_token = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND user_id = $2
+          AND live_broadcast_id IS NOT NULL
+          AND status = 'failed'
+        "#,
+    )
+    .bind(video_id)
+    .bind(user_id)
+    .execute(&db)
+    .await
+    .map_err(|err| {
+        tracing::error!("Livestream replay retry update failed: {err}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not queue this replay.",
+        )
+    })?;
+
+    if result.rows_affected() != 1 {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "This replay has already been queued or changed.",
+        ));
+    }
+
+    Ok(Json(json!({
+        "id": video_id,
+        "status": "processing",
+        "message": "Replay queued for processing."
     })))
 }
 
@@ -2452,13 +3649,20 @@ async fn upload_music_video(
 }
 
 pub fn router(db: PgPool) -> Router {
+    start_scheduled_video_publisher(db.clone());
+
     Router::new()
+        .route("/v1/videos/search", get(search_public_videos))
         .route("/v1/videos", get(list_public).post(upload_video))
         .route(
             "/v1/music/videos",
             get(list_music_videos).post(upload_music_video),
         )
         .route("/v1/videos/mine", get(list_mine))
+        .route(
+            "/v1/videos/replays/:broadcast_id/visibility",
+            axum::routing::put(update_replay_visibility),
+        )
         .route("/v1/videos/shorts", get(list_shorts))
         .route("/v1/videos/channel/:username", get(list_channel))
         .route("/v1/videos/:video_id/owner", get(video_owner_profile))
@@ -2501,8 +3705,30 @@ pub fn router(db: PgPool) -> Router {
             get(hls_audio_segment),
         )
         .route(
+            "/v1/videos/:video_id/replay",
+            axum::routing::put(update_live_replay_details),
+        )
+        .route(
+            "/v1/videos/replays/:broadcast_id/details",
+            axum::routing::put(update_live_broadcast_replay_details),
+        )
+        .route(
+            "/v1/videos/replays/:broadcast_id/progress",
+            get(get_live_replay_progress)
+                .put(save_live_replay_progress)
+                .delete(delete_live_replay_progress),
+        )
+        .route(
             "/v1/videos/:video_id/visibility",
             axum::routing::put(update_video_visibility),
+        )
+        .route(
+            "/v1/videos/:video_id/schedule",
+            axum::routing::post(schedule_video).delete(cancel_video_schedule),
+        )
+        .route(
+            "/v1/videos/:video_id/retry-processing",
+            axum::routing::post(retry_live_replay_processing),
         )
         .route("/v1/videos/:video_id", axum::routing::delete(delete_video))
         .layer(DefaultBodyLimit::max(MAX_VIDEO_BYTES + 1024 * 1024))
@@ -2615,6 +3841,47 @@ mod video_validation_tests {
         assert!(!valid_subtitle_language("en-US-"));
         assert!(!valid_subtitle_language("en_US"));
         assert!(!valid_subtitle_language("en US"));
+    }
+
+    #[test]
+    fn srt_converts_to_webvtt() {
+        let source = "1\r\n00:00:01,000 --> 00:00:03,500\r\nHello world\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,000\r\nSecond line\r\n";
+
+        let converted = convert_srt_to_webvtt(source).unwrap();
+
+        assert!(converted.starts_with("WEBVTT\n\n"));
+        assert!(converted.contains("00:00:01.000 --> 00:00:03.500"));
+        assert!(converted.contains("Hello world"));
+        assert!(converted.contains("00:00:04.000 --> 00:00:05.000"));
+        assert!(valid_webvtt(&converted));
+    }
+
+    #[test]
+    fn srt_accepts_bom_and_lf_line_endings() {
+        let source = "\u{feff}1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let converted = convert_srt_to_webvtt(source).unwrap();
+
+        assert!(converted.contains("Hello"));
+        assert!(valid_webvtt(&converted));
+    }
+
+    #[test]
+    fn srt_rejects_invalid_cues_and_timestamps() {
+        for source in [
+            "",
+            "not a subtitle",
+            "1\n00:00:03,000 --> 00:00:01,000\nBackwards",
+            "1\n00:61:01,000 --> 00:00:02,000\nInvalid minutes",
+            "1\n00:00:01,00 --> 00:00:02,000\nInvalid milliseconds",
+            "1\n00:00:01,000 --> 00:00:02,000\n",
+            "1\ninvalid --> timestamp\nText",
+            "1\n00:00:01,000 --> 00:00:02,000\nText\0",
+        ] {
+            assert!(
+                convert_srt_to_webvtt(source).is_none(),
+                "unexpectedly accepted SRT: {source:?}"
+            );
+        }
     }
 
     #[test]

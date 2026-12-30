@@ -6,11 +6,16 @@ import urllib.request
 import uuid
 import time
 from pathlib import Path
+from test_account_cleanup import TestAccountCleanup
+
+test_cleanup = TestAccountCleanup()
 
 BASE = "http://127.0.0.1:3000"
 MAILBOX = Path(".local-mail")
 username = "post" + uuid.uuid4().hex[:10]
+test_cleanup.add(username)
 email = username + "@example.test"
+print(f"Temporary test account: {username} ({email})")
 password = getpass.getpass("Temporary test password (12-128 characters): ")
 
 if not 12 <= len(password.encode()) <= 128:
